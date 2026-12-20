@@ -10,6 +10,10 @@
 #include <cctype>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
+#include <cstring>
+#include <limits>
+#include <map>
 #include <filesystem>
 #include <functional>
 #include <format>

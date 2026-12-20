@@ -80,6 +80,18 @@ namespace hdt::world
 		// appended (fork build wc12):
 		float groundOff = 0.0f;        // >0 = the item's "ground" shapes (VirtualGround planes on NPC Root) are switched off while this is on.
 		                               // Riding lifts NPC Root to the saddle, so that plane would hold the skirt up as a flat disc.
+		// Settle 2.0 (official FSMP path only; appended, size-guarded): >= 0 = no tie may move the cloth it carries
+		// closer to the hips/legs than the measured skin plus this many units (the skin comes from the actor's own
+		// skin-shaded meshes and the outfit's collision proxies in the reference pose); < 0 = off (1.x behaviour)
+		float legClearance = 1.0f;
+		// Settle 2.0 (official FSMP path; appended): long skirts (no hug) get a leg collider while seated, tubes around
+		// the thighs and shins at the measured skin; the value is its penetration depth (units); <= 0 = off
+		float legCollider = 5.0f;
+		// Settle 2.0 (official FSMP path; appended): while seated, the outfit's own body colliders (per-triangle shapes
+		// on kinematic bones only) are at least this thick (their <margin>, raised, never lowered). Seated cloth is pressed
+		// onto the body and rests at its contact distance, which outfits tune for standing (e.g. Dibella's 32colBody
+		// 0.1 + robe 0.6 = the underwear's height above the skin, so underwear/skin showed through); <= 0 = off
+		float bodyMargin = 1.0f;
 	};
 
 	struct ColliderDesc

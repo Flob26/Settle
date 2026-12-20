@@ -1,41 +1,59 @@
-Settle - Seat Collision for SMP Cloth  1.2.0 (beta)
-====================================================
+Settle - Seat Collision for SMP Cloth  2.0.0
+============================================
 
 What it does
 - SMP cloth (skirts, robes, capes) collides with the seat of the chair, bench or stool an actor sits on,
   instead of passing through it. Player and NPCs.
-- Main version: while seated, the lower cloth of short skirts and robes is tied to the thighs (and shins),
-  so it lies on the lap; it is locked once settled to stop jitter. Long skirts keep normal physics + seat collision.
+- While seated, the lower cloth of short skirts and robes is tied to the thighs (and shins), so it lies on the lap;
+  it is locked once settled to stop jitter. Long skirts get a leg collider instead, so they rest on the lap and
+  knees rather than sinking through the legs.
 - Riding: skirts no longer flatten into a disc on horseback. The outfit's invisible ground plane is switched off
-  while riding (both versions).
-  Main version: short skirts and robes are also tied to the thighs while riding.
+  while riding, and short skirts and robes are tied to the thighs.
 - Tails (equippable SMP tails) are never tied to the legs.
 - Only real sitting gets the hug: it is applied once the actor has settled into a seated pose. Work stations (forge,
   smelter, workbench, ...) and standing poses (guard posts, leaning, kneeling, mining) never get it (fSeatedMaxThighDrop).
 
 Requirements
 - Skyrim SE/AE with SKSE and Address Library for SKSE Plugins. Tested on 1.6.1170.
-- Faster HDT-SMP 4.1.1 (by DaymareOn and contributors).
-  Settle ships a modified build of it (SKSE\Plugins\hdtsmp64.dll) in No AVX, AVX, AVX2 and AVX-512 versions;
-  the installer asks which one: pick the same variant you chose when installing FSMP. Settle must overwrite FSMP's DLL:
-  in MO2 put Settle BELOW Faster HDT-SMP in the left pane; in Vortex make Settle load after it.
-  FSMP's other files (configs) are still used.
-  The matching hdtsmp64.pdb (debug symbols) is included: mods that read FSMP's internals, such as Banner Physics,
-  use it to recognise Settle's build. Keep it next to the DLL.
+- Faster HDT-SMP 4.1.1 (by DaymareOn and contributors), the official version, any CPU variant.
+  Settle 2.0 does not replace FSMP's hdtsmp64.dll anymore: it works through FSMP's own DynamicHDT functions.
+
+Upgrading from Settle 1.x
+- Settle 1.x contained a modified hdtsmp64.dll. Remove Settle 1.x completely (in MO2: install 2.0 with "Replace",
+  or delete the old mod first) and make sure the hdtsmp64.dll in use is the one from Faster HDT-SMP.
+- The separate "Settle + Clipping Fix" file is no longer needed: remove it as well.
+- If a 1.x hdtsmp64.dll is still installed, Settle 2.0 runs in its old 1.x mode without the 2.0 fixes, and
+  Settle.log says so.
 
 Settings
 - SKSE\Plugins\Settle.ini, re-read every time an actor sits (no restart needed). bEnabled = 0 turns Settle off.
+- Seat collision only (the former "Collision Only" version): bAutoHug = 0 and bRidingHug = 0.
 - Per-outfit overrides: SKSE\Plugins\Settle\HugOverrides\*.ini (see _Examples.ini).
-  bIgnore = 1 in an item's section makes Settle leave that item alone.
+  bIgnore = 1 in an item's section: that item is never tied to the legs (it still rests on seats).
 - Hand-tuned seated physics for specific outfits: SKSE\Plugins\Settle\SeatSwap\ (see _ReadMe.txt).
 - Log: Documents\My Games\Skyrim Special Edition\SKSE\Settle.log
 
+How it works
+- When an actor sits or mounts, Settle writes a copy of the outfit's physics file with the seat, leg ties and
+  leg colliders added, and switches the outfit to it with FSMP's DynamicHDT.SwapPhysicsFile; standing up switches back.
+- The copies go to Data\SKSE\Plugins\Settle\gen (in MO2 they land in Overwrite or your SKSE output mod).
+  They are only needed while someone sits or rides, and Settle removes them at the next game start.
+
 Known limits
 - Only real seats with collision: no effect on invisible sit markers (rocks, ledges, ground), tables or walls.
-- Long and slit skirts get seat collision only (no hug); on horseback they hang freely.
-- AVX-512 only runs on CPUs that support it; if unsure, choose AVX2 (or AVX on older CPUs). No AVX is only for CPUs without AVX.
+- Long skirts are not tied to the legs; on horseback they hang freely.
+- The experimental horse collider of 1.x (bHorseCollider) is not available in 2.0.
 
 Changelog
+- 2.0.0: runs on the official Faster HDT-SMP: no modified hdtsmp64.dll, one Settle.dll for every CPU.
+  Long skirts get a leg collider while seated (fHugLegCollider): they rest on the lap and knees.
+  Tied cloth stops just above the measured skin of the hips and legs (fHugLegClearance).
+  Less skin and underwear showing through pressed cloth when seated (fHugBodyMargin), e.g. on CBBE/3BA outfits.
+  Riding: outfit changes while mounted and saves loaded while mounted are handled.
+  Fixed the player's outfit sometimes keeping its old physics after a save loads (the swap reached the
+  first-person copy only).
+  Fixed a seated outfit staying locked in its seated shape after loading a save made while sitting.
+  The Collision Only download is replaced by two INI settings (see Settings).
 - 1.2.0: fixed skirts stretching into long sheets as soon as the actor sat down with some armors (e.g. Sons of
   Skyrim SMP Reborn guard armor): their own leg bones were not read before the leg ties were built.
   Cloth that is locked to the legs once settled no longer jitters against the seat (pouches, back panels).
@@ -53,14 +71,11 @@ Changelog
 - 1.0.1: actors already seated when a save loads are handled.
 
 Uninstall
-- Remove Settle; FSMP's own hdtsmp64.dll takes over again. Nothing is saved in your save game.
+- Remove Settle. Nothing is saved in your save game. Leftover files in Data\SKSE\Plugins\Settle\gen can be deleted.
 
 License and source
-- hdtsmp64.dll is a modified version of Faster HDT-SMP, licensed GPL-3.0 with the FSMP exceptions
-  (Licenses\GPL-3.0.txt, Licenses\FSMP-EXCEPTIONS.txt). Settle.dll is licensed GPL-3.0-or-later (Licenses\GPL-3.0.txt).
-- Source code:
-    Settle.dll:   https://github.com/Flob26/Settle
-    hdtsmp64.dll: https://github.com/Flob26/Settle-hdtSMP64 (branch flobrim-world-collision)
+- Settle.dll is licensed GPL-3.0-or-later (Licenses\GPL-3.0.txt).
+- Source code: https://github.com/Flob26/Settle
 
 Credits
 - DaymareOn and all Faster HDT-SMP / HDT-SMP contributors.

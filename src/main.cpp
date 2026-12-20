@@ -8,13 +8,14 @@
 // - Seated hug: short skirts get their lower cloth bones tied to the thighs/shins while seated (and locked after
 //   fHugFreezeDelay); long skirts (fHugLongSkirt) keep plain physics + seat collision.
 // - Per-outfit hug overrides: Data\SKSE\Plugins\Settle\HugOverrides\*.ini ([physics xml path] + fHug* keys,
-//   or bIgnore = 1 to leave that item completely alone: no ties, no rebuild, sitting or riding).
+//   or bIgnore = 1: that item is never tied to the legs, sitting or riding; it still rests on seats).
 // - Actors already seated when a save loads are picked up ~3 s after the load.
 // - Riding: riders get the hug too (thighs only, [Riding] fRide* keys); found by a 0.5 s poll.
 // - Seat swap: Data\SKSE\Plugins\Settle\SeatSwap\*.ini ("standing physics XML = seated physics XML").
 // Settings: Data\SKSE\Plugins\Settle.ini, re-read on every sit. Log: Documents\My Games\Skyrim Special Edition\SKSE\Settle.log
 
 #include "WorldCollisionAPI.h"
+#include "OfficialWorld.h"
 
 namespace
 {
@@ -364,6 +365,9 @@ namespace
 		h.frontArc = 0.0f;
 		h.centerBlend = 0.0f;
 		h.longSkirt = 0.18f;
+		h.legClearance = 1.0f;
+		h.legCollider = 5.0f;
+		h.bodyMargin = 1.0f;
 		return h;
 	}
 
@@ -447,6 +451,9 @@ namespace
 		else if (key == "fhugrelaxstiffness") h.relaxStiffness = v;
 		else if (key == "fhugrelaxangle") h.relaxAngle = v;
 		else if (key == "fhuggroundoff") h.groundOff = v;
+		else if (key == "fhuglegclearance") h.legClearance = v;
+		else if (key == "fhuglegcollider") h.legCollider = v;
+		else if (key == "fhugbodymargin") h.bodyMargin = v;
 		else return false;
 		return true;
 	}
@@ -523,6 +530,7 @@ namespace
 		if (!std::filesystem::is_directory(dir, ec)) {
 			return pairs;
 		}
+		try {  // directory iteration and path-to-string conversion can throw (odd file names)
 		for (const auto& e : std::filesystem::directory_iterator(dir, ec)) {
 			if (!e.is_regular_file(ec)) {
 				continue;
@@ -549,13 +557,16 @@ namespace
 				}
 			}
 		}
+		} catch (const std::exception& ex) {
+			SKSE::log::warn("SeatSwap folder could not be read completely: {}", ex.what());
+		}
 		return pairs;
 	}
 
 	// Data\SKSE\Plugins\Settle\HugOverrides\*.ini:
 	//   [meshes\armor\Some Outfit\skirt.xml]   <- the outfit's physics XML path (as in the log's "hug ..." lines)
 	//   fHugPullFraction = 0.5                  <- any fHug* key; unlisted keys keep the main INI value
-	//   bIgnore = 1                             <- Settle leaves this item alone (no ties, not rebuilt)
+	//   bIgnore = 1                             <- never tied to the legs (it still rests on seats)
 	struct HugOverride
 	{
 		std::string path;
@@ -571,6 +582,7 @@ namespace
 		if (!std::filesystem::is_directory(dir, ec)) {
 			return out;
 		}
+		try {  // directory iteration and path-to-string conversion can throw (odd file names)
 		for (const auto& e : std::filesystem::directory_iterator(dir, ec)) {
 			auto ext = e.path().extension().string();
 			std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
@@ -605,6 +617,9 @@ namespace
 				} catch (...) {
 				}
 			}
+		}
+		} catch (const std::exception& ex) {
+			SKSE::log::warn("HugOverrides folder could not be read completely: {}", ex.what());
 		}
 		return out;
 	}
@@ -922,13 +937,25 @@ namespace
 			auto actorHandle = a_actor->GetHandle();
 			const float freezeDelay = g_world->version() >= 4 ? s.freezeDelay : 0.0f;
 			const float maxDrop = s.seatedMaxThighDrop;
-			std::thread([actorHandle, id, serial, freezeDelay, maxDrop]() {
+			const bool  seatReports = s.hug.debug != 0;
+			std::thread([actorHandle, id, serial, freezeDelay, maxDrop, seatReports]() {
 				using clock = std::chrono::steady_clock;
 				auto firstSample = clock::time_point{};
 				auto hugSince = clock::time_point{};
 				float lo = 1000.0f, hi = -1000.0f;
+				int   ticksOn = 0;  // ticks since the hug turned on
 				for (int i = 0; i < 2400; ++i) {  // every 0.25 s while seated, at most 10 min
 					std::this_thread::sleep_for(std::chrono::milliseconds(250));
+					if (hugSince != clock::time_point{}) {
+						++ticksOn;
+						if (seatReports && (ticksOn == 1 || ticksOn == 4 || ticksOn == 8)) {
+							const auto label = std::format("{:.2f} s after the hug turned on", ticksOn * 0.25f);
+							SKSE::GetTaskInterface()->AddTask([id, label]() { settle::official::QueueSeatReport(id, label.c_str()); });
+						}
+						if (freezeDelay <= 0.0f && ticksOn >= 8) {
+							return;
+						}
+					}
 					// 0 waiting, 1 sampled, 2 abort (stood up / re-sat / gone), 3 hug turned on, 4 frozen
 					auto state = std::make_shared<int>(0);
 					auto drop = std::make_shared<float>(-1.0f);
@@ -945,7 +972,7 @@ namespace
 							*state = 0;
 						} else if (freezeNow) {
 							const auto c = g_world->freezeSeatedHug(id);
-							SKSE::log::info("+++ {:08X}: seated hug frozen ({} constraints locked)", id, c);
+							SKSE::log::info("+++ {:08X}: seated hug freeze {} ({})", id, c ? "requested" : "not available", c);
 							*state = 4;
 						} else if (!hugOn) {
 							*drop = ThighDropDegrees(actor.get());
@@ -971,7 +998,7 @@ namespace
 					}
 					if (*state == 3) {
 						hugSince = clock::now();
-						if (freezeDelay <= 0.0f) {
+						if (freezeDelay <= 0.0f && !seatReports) {
 							return;
 						}
 						continue;
@@ -1085,6 +1112,7 @@ namespace
 		RE::ActorHandle    actor;
 		hdt::world::Handle collider = 0;
 		bool               rebuilt = false;  // outfits rebuilt for riding (hug and/or ground plane off)
+		int                polls = 0;        // debug: NPC Root plane report every 2 s
 	};
 	std::unordered_map<RE::FormID, Riding> g_riding;  // main thread only
 
@@ -1100,6 +1128,7 @@ namespace
 		}
 		const bool rebuilt = it->second.rebuilt;
 		g_riding.erase(it);
+		settle::official::SetRideProbe(a_id, false);
 		if (rebuilt && g_world && g_world->version() >= 3) {
 			g_world->setSeatedHug(a_id, nullptr, nullptr, 0);
 		}
@@ -1222,6 +1251,8 @@ namespace
 		}
 	}
 
+	std::chrono::steady_clock::time_point g_loadedAt{};  // kPostLoadGame (riders wait for FSMP's rebuild)
+
 	// Settings for the riding poll: read when someone new mounts (at most every 2 s), not on every poll.
 	std::optional<Settings> g_rideSettings;
 	std::chrono::steady_clock::time_point g_rideSettingsAt{};
@@ -1243,9 +1274,15 @@ namespace
 				}
 			}
 		}
+		// on the horse: mounting (waiting for / playing the mount animation) or riding. Applying while the mount
+		// animation plays keeps the ground plane (NPC Root at saddle height) from flattening the skirt meanwhile.
 		auto fullyMounted = [](RE::Actor* a) {
 			auto* state = a->AsActorState();
-			return state && a->IsOnMount() && state->GetSitSleepState() == RE::SIT_SLEEP_STATE::kRidingMount;
+			if (!state || !a->IsOnMount()) {
+				return false;
+			}
+			const auto ss = state->GetSitSleepState();
+			return ss == RE::SIT_SLEEP_STATE::kRidingMount || ss == RE::SIT_SLEEP_STATE::kWaitingForSitAnim || ss == RE::SIT_SLEEP_STATE::kWantToSit;
 		};
 		// a rider keeps the riding setup until fully off the horse (not when the dismount animation starts:
 		// the ground plane would come back while NPC Root is still at saddle height)
@@ -1255,6 +1292,8 @@ namespace
 		};
 
 		const auto now = std::chrono::steady_clock::now();
+		// right after loading a save FSMP is still building the outfits: wait like RescanSeated does
+		const bool settling = g_loadedAt != std::chrono::steady_clock::time_point{} && now - g_loadedAt < std::chrono::seconds(3);
 		bool newRider = false;
 		for (auto* a : actors) {
 			if (a && fullyMounted(a) && !g_riding.contains(a->GetFormID()) && !g_active.contains(a->GetFormID())) {
@@ -1279,10 +1318,17 @@ namespace
 			if (g_riding.contains(id)) {
 				if (on && inRange && stillOnHorse(a)) {
 					seen.insert(id);
+					settle::official::Refresh(id);  // re-equip / outfit change / 3D reload while riding
+					if (s.ride.debug && ++g_riding[id].polls % 4 == 2) {  // full shape report: bRideDebug only (heavy)
+						settle::official::QueueSeatReport(id, "riding");
+					}
 				}
 				continue;
 			}
-			if (on && inRange && fullyMounted(a) && !g_active.contains(id)) {
+			if (on && inRange && fullyMounted(a) && g_active.contains(id)) {
+				RemoveFor(id, "mounted a horse");  // a furniture entry that never got its stand-up event
+			}
+			if (on && inRange && !settling && fullyMounted(a) && !g_active.contains(id)) {
 				seen.insert(id);
 				auto params = s.ride;
 				params.size = sizeof(params);
@@ -1301,8 +1347,13 @@ namespace
 						skip.push_back(o.path.c_str());
 				const auto n = rebuild ? g_world->setSeatedHug(id, &params, skip.data(), static_cast<std::uint32_t>(skip.size())) : 0;
 				g_riding[id] = { a->GetHandle(), AddHorseCollider(a, s), rebuild };
-				SKSE::log::info("+++ {} ({:08X}): riding on, {} hug constraints + ground planes (ground plane {}, riding hug {})",
-					a->GetName(), id, n, params.groundOff > 0.f ? "off" : "kept", s.ridingHug ? "on" : "off");
+				if (s.ride.debug || s.hug.debug) {
+					settle::official::SetRideProbe(id, true);
+				}
+				auto* rs = a->AsActorState();
+				SKSE::log::info("+++ {} ({:08X}): riding on ({}), {} hug constraints (ground plane {}, riding hug {})",
+					a->GetName(), id, rs && rs->GetSitSleepState() == RE::SIT_SLEEP_STATE::kRidingMount ? "mounted" : "mounting", n,
+					params.groundOff > 0.f ? "off" : "kept", s.ridingHug ? "on" : "off");
 			}
 		}
 		std::vector<RE::FormID> gone;
@@ -1374,6 +1425,8 @@ namespace
 		g_world = api;
 		SKSE::log::info("FSMP world-collision interface v{} received{}{}", api->version(), api->version() >= 2 ? "" : " (no seat swap: needs v2)",
 			api->version() >= 3 ? "" : " (no generic hug: needs v3)");
+		SKSE::log::warn("the Settle 1.x FSMP build (modified hdtsmp64.dll) is installed: Settle runs in its 1.x mode. Settle 2.0 needs only the "
+						"official Faster HDT-SMP; reinstall official FSMP to get the 2.0 fixes (3BA/CBBE clipping, long-skirt leg collider, riding fixes).");
 	}
 
 	void OnMessage(SKSE::MessagingInterface::Message* a_msg)
@@ -1386,7 +1439,14 @@ namespace
 			break;
 		case SKSE::MessagingInterface::kDataLoaded:
 			if (!g_world) {
-				SKSE::log::error("no FSMP world-collision interface: this needs the Flobrim fork of Faster HDT-SMP. Seat collision is OFF.");
+				// Settle 2.0: no fork DLL -> official FSMP, through generated physics copies and DynamicHDT
+				g_world = settle::official::Get();
+				if (g_world) {
+					settle::official::InstallLateFrameHook();
+					SKSE::log::info("official FSMP mode (no Settle FSMP build): seat collision, leg hug, leg collider, freeze and riding through generated physics copies");
+				} else {
+					SKSE::log::error("no FSMP world-collision interface and the official-FSMP mode could not start. Seat collision is OFF.");
+				}
 			}
 			RE::ScriptEventSourceHolder::GetSingleton()->AddEventSink<RE::TESFurnitureEvent>(FurnitureSink::Get());
 			if (g_world) {
@@ -1409,6 +1469,8 @@ namespace
 			RemoveAll("loading a save");
 			break;
 		case SKSE::MessagingInterface::kPostLoadGame:
+			g_loadedAt = std::chrono::steady_clock::now();
+			settle::official::OnSaveLoaded();
 			if (g_world) {
 				RescanSeated("loading a save");
 			}

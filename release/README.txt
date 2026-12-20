@@ -1,4 +1,4 @@
-Packaging layout (Dev/Settle-release/Settle <ver>/): fomod/ (info.xml, ModuleConfig.xml), 00 Core (Settle.dll, data/SKSE/Plugins/Settle/*, docs/Settle_ReadMe.txt -> Docs/Settle/, fork LICENSE + EXCEPTIONS -> Docs/Settle/Licenses/),
-01 CPU No AVX|AVX|AVX2|AVX-512 (hdtsmp64.dll + its matching hdtsmp64.pdb from the fork presets flobrim-vs2026-noavx|avx|avx2|avx512, branch flobrim-world-collision), 10 Main (data/SKSE/Plugins/Settle.ini), 20 Collision Only (Settle.CollisionOnly.ini as Settle.ini).
-Optional merge file (Settle + Clipping Fix <ver>): fomod/merge-*.xml as info.xml/ModuleConfig.xml, 00 Core/Docs (docs/Settle_ClippingFix_ReadMe.txt + licenses), 01 CPU * with hdtsmp64.dll from branch settle-guard.
-All eight DLLs: Dev/FSMP-fork/build_fsmp.bat -> Dev/Settle-release/dlls/<main|merge>/<variant>/. Archive: 7z -mx=9.
+Packaging layout 2.0+ (Dev/Settle-release/Settle <ver>/, no installer; archive root = Data):
+SKSE/Plugins/Settle.dll (build/Release), SKSE/Plugins/Settle.ini and SKSE/Plugins/Settle/* (data/), meshes/Settle/SettleSeat.nif (data/),
+Docs/Settle/Settle_ReadMe.txt (docs/Settle_ReadMe.txt), Docs/Settle/Licenses/GPL-3.0.txt (LICENSE). Archive: 7z -mx=9.
+1.x (fork) packaging used fomod/ and the hdtsmp64.dll CPU variants from Dev/FSMP-fork/build_fsmp.bat; kept here for reference.
