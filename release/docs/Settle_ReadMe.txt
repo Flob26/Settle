@@ -1,4 +1,4 @@
-Settle - Seat Collision for SMP Cloth  2.0.0
+Settle - Seat Collision for SMP Cloth  2.0.1
 ============================================
 
 What it does
@@ -45,6 +45,14 @@ Known limits
 - The experimental horse collider of 1.x (bHorseCollider) is not available in 2.0.
 
 Changelog
+- 2.0.1: much less work when an NPC gets the leg hug or the freeze (about 2.5x faster): less of a hitch when NPCs sit down.
+  Outfits no longer keep their seated physics after loading a save made while sitting, or when a seated NPC
+  unloads and comes back.
+  After standing up or dismounting, the outfit's physics restart cleanly.
+  NPCs that leave a seat without the game reporting it are now noticed within a second.
+  Fixed NPCs sometimes keeping the seat collision after standing up.
+  Fixed the leg hug sometimes not turning on after a long frame or a menu.
+  Timing details in Settle.log only with bHugDebug = 1.
 - 2.0.0: runs on the official Faster HDT-SMP: no modified hdtsmp64.dll, one Settle.dll for every CPU.
   Long skirts get a leg collider while seated (fHugLegCollider): they rest on the lap and knees.
   Tied cloth stops just above the measured skin of the hips and legs (fHugLegClearance).

@@ -29,6 +29,10 @@ namespace settle::official
 	// files FSMP last confirmed on their next apply. No-op on the fork.
 	void OnSaveLoaded();
 
+	// [perf] measurement build: notes an event for the frame-spike log (main thread). No-op on the fork.
+	void PerfMark(const char* a_what);
+	void SetPerfLog(bool a_on);  // [perf] timing lines in Settle.log (bHugDebug)
+
 	// Diagnostic (bHugDebug / bRideDebug): every 2 s while riding, how far the horse's SaddleBone / HorseSpine2 move
 	// relative to the rider's NPC Root (decides how a horse collider must follow the horse).
 	void SetRideProbe(RE::FormID a_actor, bool a_on);

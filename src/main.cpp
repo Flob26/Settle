@@ -637,6 +637,7 @@ namespace
 		bool               hug = false;  // generic hug turned on for this actor
 		bool               hugPending = false;  // 1.1.2: hug wanted, waiting for a seated pose
 		std::uint32_t      serial = 0;   // identifies this sit (for the delayed freeze)
+		int                notSitting = 0;  // consecutive 0.5 s polls that found the actor not sitting (PollSweep)
 	};
 	std::uint32_t g_sitSerial = 0;
 	std::unordered_map<RE::FormID, Active> g_active;  // by actor FormID; main thread only
@@ -700,6 +701,31 @@ namespace
 		}
 		for (auto id : stale) {
 			RemoveFor(id, "sweep: actor gone or not sitting");
+		}
+	}
+
+	// Every 0.5 s: the furniture exit event does not always come (an NPC that gives up a sit, AI moving actors during a
+	// time skip, a reset): an actor Settle still treats as seated but found standing on two polls in a row (1 s, so a
+	// sit that is just starting is left alone) gets the stand-up handling.
+	void PollSweep()
+	{
+		std::vector<std::pair<RE::FormID, const char*>> stale;
+		for (auto& [id, a] : g_active) {
+			auto actor = a.actor.get();
+			if (!actor || !actor->Get3D()) {
+				stale.emplace_back(id, "poll: actor gone");
+				continue;
+			}
+			if (actor->AsActorState()->GetSitSleepState() == RE::SIT_SLEEP_STATE::kNormal) {
+				if (++a.notSitting >= 2) {
+					stale.emplace_back(id, "poll: standing, no exit event");
+				}
+			} else {
+				a.notSitting = 0;
+			}
+		}
+		for (auto& [id, why] : stale) {
+			RemoveFor(id, why);
 		}
 	}
 
@@ -990,7 +1016,9 @@ namespace
 						}
 						done->store(true);
 					});
-					for (int w = 0; w < 200 && !done->load(); ++w) {
+					// wait for the main thread (up to 30 s: a menu, a long frame); giving up after 1 s left NPCs seated
+					// with no hug or freeze after a stall
+					for (int w = 0; w < 6000 && !done->load(); ++w) {
 						std::this_thread::sleep_for(std::chrono::milliseconds(5));
 					}
 					if (!done->load() || *state == 2 || *state == 4) {
@@ -1025,6 +1053,8 @@ namespace
 			}).detach();
 		}
 
+		const auto perfSit = std::chrono::steady_clock::now();  // [perf] timing (logged with bHugDebug)
+		settle::official::SetPerfLog(s.hug.debug != 0);
 		std::vector<BodyTris> bodies;
 		CollectBodies(root, bodies);
 		std::size_t raw = 0;
@@ -1054,6 +1084,13 @@ namespace
 		d.friction = s.friction;
 		d.ownerFormID = id;
 		const auto handle = g_world->addCollider(d);
+		{
+			const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - perfSit).count();
+			if (s.hug.debug) {
+				SKSE::log::info("[perf] {:08X} seat collider built in {:.1f} ms ({} triangles read)", id, ms, raw);
+			}
+			settle::official::PerfMark(std::format("{:08X} seat collider {:.1f} ms", id, ms).c_str());
+		}
 		SKSE::log::info("+++ {} ({:08X}) sat in {:08X} '{}': {} of {} triangles, {} vertices -> collider {} (margin {:.1f}, penetration {:.1f}, friction {:.2f}, {})",
 			a_actor->GetName(), id, a_furn->GetFormID(), furnName, d.triangleCount, raw, d.vertexCount, handle,
 			d.margin, d.penetration, d.friction, s.upFacingOnly ? "up-facing only" : "all triangles");
@@ -1372,7 +1409,10 @@ namespace
 		std::thread([]() {
 			for (;;) {
 				std::this_thread::sleep_for(std::chrono::milliseconds(500));
-				SKSE::GetTaskInterface()->AddTask([]() { PollRiding(); });
+				SKSE::GetTaskInterface()->AddTask([]() {
+					PollSweep();
+					PollRiding();
+				});
 			}
 		}).detach();
 	}

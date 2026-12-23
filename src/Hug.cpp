@@ -166,6 +166,9 @@ namespace settle::hug
 			const std::uint32_t boneCount = data->GetBoneCount();
 			bool                cloth = false;
 			std::vector<RE::NiTransform> m(boneCount);
+			// per bone, worked out once per shape (not per vertex): its XML name, whether it is a tied cloth bone
+			std::vector<std::string> boneXml(boneCount);
+			std::vector<char>        clothBone(boneCount, 0);
 			for (std::uint32_t i = 0; i < boneCount; ++i) {
 				auto* bone = skin->bones[i];
 				const auto* w = bone ? pose.Get(bone) : nullptr;
@@ -173,7 +176,9 @@ namespace settle::hug
 					return skip(bone ? "bone missing from the reference pose" : "null bone");
 				}
 				m[i] = (*w) * data->GetBoneDataSkinToBone(i);
-				cloth = cloth || a_cloth.contains(XmlName(bone));
+				boneXml[i] = XmlName(bone);
+				clothBone[i] = a_cloth.contains(boneXml[i]) ? 1 : 0;
+				cloth = cloth || clothBone[i];
 			}
 			if (!cloth) {
 				auto* prop = rd.shaderProperty.get();
@@ -202,6 +207,24 @@ namespace settle::hug
 			}
 			const int bpv = std::min<int>(p0.bonesPerVertex, 4);
 			std::uint32_t used = 0, bad = 0;
+			// skin shapes: whether a vertex dominated by this bone is hip/leg skin (a leg bone or the pelvis/buttocks)
+			std::vector<char> legBone;
+			std::vector<leg::Carried*>              carriedOf;  // cloth shapes: the bone's list in out.carried (stable)
+			if (cloth) {
+				carriedOf.assign(boneCount, nullptr);
+				for (std::uint32_t i = 0; i < boneCount; ++i) {
+					if (clothBone[i]) {
+						carriedOf[i] = &out.carried[boneXml[i]];
+					}
+				}
+			} else {
+				legBone.assign(boneCount, 0);
+				for (std::uint32_t i = 0; i < boneCount; ++i) {
+					auto*             b = skin->bones[i];
+					const std::string bn = b->name.c_str() ? b->name.c_str() : "";
+					legBone[i] = (NodeUnder(b, a_legNames, a_root) || bn.find("Pelvis") != std::string::npos || bn.find("Butt") != std::string::npos) ? 1 : 0;
+				}
+			}
 			for (std::uint32_t k = 0; k < part->vertexCount; ++k) {
 				leg::SkinVertex sv;
 				if (!leg::Decode(raw, dyn, L, k, boneCount, bpv, sv)) {
@@ -231,21 +254,18 @@ namespace settle::hug
 				if (cloth) {
 					for (int j = 0; j < 4; ++j) {
 						if (sv.bone[j] >= 0 && sv.w[j] >= 0.2f) {
-							auto bn = XmlName(skin->bones[sv.bone[j]]);
-							if (!a_cloth.contains(bn)) {
+							auto* list = carriedOf[sv.bone[j]];
+							if (!list) {
 								continue;
 							}
-							out.carried[bn].push_back({ F(P), sv.w[j] / tw });
+							list->push_back({ F(P), sv.w[j] / tw });
 							++used;
 						}
 					}
 					continue;
 				}
 				// skin of the hips and legs only (dominant bone on a leg, or the pelvis/buttocks)
-				auto*             db = skin->bones[dom];
-				const std::string dn = db->name.c_str() ? db->name.c_str() : "";
-				if ((NodeUnder(db, a_legNames, a_root) || dn.find("Pelvis") != std::string::npos || dn.find("Butt") != std::string::npos) &&
-					out.surface.Add(F(P))) {
+				if (legBone[dom] && out.surface.Add(F(P))) {
 					++used;
 				}
 			}
