@@ -236,7 +236,7 @@ namespace RE
 	{
 		BSFixedString                   name;
 		NiNode*                         parent = nullptr;
-		NiTransform                     local, world;
+		NiTransform                     local, world, previousWorld;
 		NiPointer<bhkNiCollisionObject> collisionObject;
 		std::unique_ptr<NiStringExtraData> marker;
 		bool                            culled = false;
@@ -285,6 +285,7 @@ namespace RE
 	}
 	inline void NiAVObject::Update(NiUpdateData& d)
 	{
+		previousWorld = world;
 		world = parent ? parent->world * local : local;
 		if (auto* nd = AsNode())
 			for (auto& c : nd->children) c->Update(d);
@@ -551,7 +552,7 @@ namespace REL
 	};
 }
 
-namespace mock { void FsmpSync(); inline void (*thunk)(void*) = nullptr; inline bool verbose = false; inline std::vector<std::string> log; }
+namespace mock { void FsmpSync(); inline std::optional<bool> (*directSwap)(RE::FormID, const std::string&, const std::string&) = nullptr; inline void (*thunk)(void*) = nullptr; inline bool verbose = false; inline std::vector<std::string> log; }
 namespace SKSE
 {
 	namespace log

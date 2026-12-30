@@ -13,7 +13,15 @@ namespace game
 	struct System { std::string file; bool built = false; bool seat = false; std::vector<RE::NiPoint3> verts; int ties = 0; };
 	struct Item { RE::NiPointer<RE::NiNode> node; std::string file, nif; System sys; };
 	inline std::unordered_map<RE::FormID, std::vector<Item>> fsmp;
-	inline int rebuilds = 0, resetsDone = 0, renderErrors = 0;
+	inline int rebuilds = 0, resetsDone = 0, renderErrors = 0, motionErrors = 0;
+	inline bool  direct = !std::getenv("SETTLE_VM");  // FSMP's function can be called without the script engine
+	inline int   heldFrames = 0;
+	inline int   refuse = 0;           // the next swaps that fail
+
+	inline int   directCalls = 0;
+	inline int   standingSeen = 0;     // rebuilds on the script engine's threads: the game can draw the reference pose meanwhile
+	inline bool  vmAfterSync = true;   // the script engine runs after FSMP's frame sync, right before drawing
+	inline float clothSwing = 5;       // how far the simulated cloth is from its rest pose
 	inline std::vector<std::string> composed;  // every generated file FSMP was asked to load
 
 	inline System Build(Item& i)
@@ -39,14 +47,32 @@ namespace game
 	}
 	inline bool SwapPhysicsFile(RE::FormID a, const std::string& o, const std::string& n)
 	{
+		if (refuse > 0 && refuse--) return false;
 		for (auto& i : fsmp[a])
 			if (i.file == o) {  // letter by letter, first match only
 				i.file = n;
 				i.sys = Build(i);
+				// createOrUpdateSystem: reference pose, update, animated pose back, update
+				if (auto* act = RE::TESForm::LookupByID<RE::Actor>(a); act && act->root) {
+					auto* pelvis = act->root->GetObjectByName("NPC Pelvis [Pelv]");
+					const auto was = pelvis->local;
+					RE::NiUpdateData d;
+					pelvis->local.translate.z += 30;
+					act->root->Update(d);
+					pelvis->local = was;
+					act->root->Update(d);
+				}
 				return true;
 			}
 		return false;
 	}
+	inline std::optional<bool> DirectSwap(RE::FormID a, const std::string& o, const std::string& n)
+	{
+		if (!direct || !RE::BSScript::Internal::VirtualMachine::GetSingleton()->hasScript) return std::nullopt;
+		++directCalls;
+		return SwapPhysicsFile(a, o, n);
+	}
+	inline const bool directSet = (mock::directSwap = DirectSwap, true);
 	inline void ResetPhysics(RE::FormID a) { ++resetsDone; for (auto& i : fsmp[a]) i.sys = Build(i); }
 
 	// ---- content
@@ -223,7 +249,7 @@ namespace game
 			vm.calls.pop_front();
 			if (--c.due > 0) { vm.calls.push_back(std::move(c)); continue; }
 			bool ok = true;
-			if (c.fn == "SwapPhysicsFile") ok = SwapPhysicsFile(c.args.actor, c.args.a, c.args.b);
+			if (c.fn == "SwapPhysicsFile") standingSeen += ok = SwapPhysicsFile(c.args.actor, c.args.a, c.args.b);
 			else ResetPhysics(c.args.actor);
 			if (c.cb) (*c.cb)(RE::BSScript::Variable{ ok });
 		}
@@ -231,14 +257,30 @@ namespace game
 	inline void Frame(double dt = 1.0 / 60)
 	{
 		std::chrono::fake_clock::t += std::chrono::nanoseconds((long long)(dt * 1e9));
-		RunVM();
+		for (auto& [id, items] : fsmp)  // animation
+			if (auto* a = RE::TESForm::LookupByID<RE::Actor>(id); a && a->root) { RE::NiUpdateData d; a->root->Update(d); }
+		if (!vmAfterSync) RunVM();
 		std::vector<std::function<void()>> q;
 		q.swap(SKSE::GetTaskInterface()->q);
 		for (auto& f : q) f();
 		if (mock::thunk) mock::thunk(nullptr);
+		if (vmAfterSync) RunVM();
 		// what is drawn: the cloth must be where FSMP put it
-		for (auto& [n, w] : written)
-			if (n->world.translate.GetDistance(w.translate) > 1e-3f) ++renderErrors;
+		// (or, frozen, exactly where it was on the thigh in the frame before)
+		static std::unordered_map<RE::NiAVObject*, RE::NiPoint3> last;
+		for (auto& [n, w] : written) {
+			auto* top = n;
+			while (top->parent) top = top->parent;
+			auto* thigh = top->GetObjectByName("NPC L Thigh [LThg]");
+			const auto on = thigh ? thigh->world.Invert() * n->world.translate : n->world.translate;
+			const auto was = std::exchange(last[n], on);
+			if (n->world.translate.GetDistance(w.translate) <= 1e-3f) continue;
+			if (was.GetDistance(on) <= 1e-2f) ++heldFrames;
+			else ++renderErrors;
+		}
+		for (auto& [id, items] : fsmp)  // nobody moves in these tests: the last frame's body must be where the body is
+			if (auto* a = RE::TESForm::LookupByID<RE::Actor>(id); a && a->root)
+				if (auto* p = a->root->GetObjectByName("NPC Pelvis [Pelv]"); p->previousWorld.translate.GetDistance(p->world.translate) > 1e-3f) ++motionErrors;
 	}
 	inline void Run(double seconds) { for (int i = 0; i < seconds * 60; ++i) Frame(); }
 
@@ -269,7 +311,7 @@ namespace mock
 	void FsmpSync()
 	{
 		game::written.clear();
-		std::uniform_real_distribution<float> u(-20, 20);
-		game::ForCloth([&](RE::NiAVObject* c) { c->world.translate = { u(game::rng), u(game::rng), u(game::rng) }; game::written[c] = c->world; });
+		std::uniform_real_distribution<float> u(-1, 1);
+		game::ForCloth([&](RE::NiAVObject* c) { c->world = c->parent->world * c->local; c->world.translate.x += game::clothSwing + u(game::rng); game::written[c] = c->world; });
 	}
 }

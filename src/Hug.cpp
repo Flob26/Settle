@@ -59,6 +59,19 @@ namespace settle::hug
 			}
 		}
 
+		void Shown(RE::NiAVObject* a_obj, std::vector<std::pair<RE::NiAVObject*, std::pair<RE::NiTransform, RE::NiTransform>>>& a_out, int a_depth = 0)
+		{
+			if (!a_obj || a_depth > 256) {
+				return;
+			}
+			a_out.push_back({ a_obj, { a_obj->world, a_obj->previousWorld } });
+			if (auto* node = a_obj->AsNode()) {
+				for (auto& child : node->GetChildren()) {
+					Shown(child.get(), a_out, a_depth + 1);
+				}
+			}
+		}
+
 		bool NodeUnder(RE::NiAVObject* n, const std::unordered_set<std::string>& names, RE::NiAVObject* stop)
 		{
 			for (int depth = 0; n && depth < 64; ++depth, n = n->parent) {
@@ -148,6 +161,9 @@ namespace settle::hug
 				return;
 			}
 			const std::string name = geom->name.c_str() ? geom->name.c_str() : "";
+			if (name.find("[Ovl") != std::string::npos || name.find("[SOvl") != std::string::npos) {
+				return;  // RaceMenu's overlays: copies of the body, hands and feet, which are read themselves
+			}
 			auto skip = [&](const char* why) { out.shapes.push_back(std::format("'{}': skipped ({})", name, why)); };
 
 			auto& rd = geom->GetGeometryRuntimeData();
@@ -231,16 +247,16 @@ namespace settle::hug
 					++bad;
 					continue;
 				}
-				const RE::NiPoint3 v{ sv.pos.x, sv.pos.y, sv.pos.z };
-				RE::NiPoint3       P{};
-				float              tw = 0.0f, best = 0.0f;
-				int                dom = -1;
+				// most vertices are of no use here (upper body, cloth on fixed bones): found out before the costly part
+				float tw = 0.0f, best = 0.0f;
+				int   dom = -1;
+				bool  wanted = false;
 				for (int j = 0; j < 4; ++j) {
 					if (sv.bone[j] < 0) {
 						continue;
 					}
-					P += (m[sv.bone[j]] * v) * sv.w[j];
 					tw += sv.w[j];
+					wanted = wanted || (cloth && sv.w[j] >= 0.2f && carriedOf[sv.bone[j]]);
 					if (sv.w[j] > best) {
 						best = sv.w[j];
 						dom = sv.bone[j];
@@ -249,6 +265,16 @@ namespace settle::hug
 				if (!(tw > 0.0f) || dom < 0) {
 					++bad;
 					continue;
+				}
+				if (cloth ? !wanted : !legBone[dom]) {
+					continue;
+				}
+				const RE::NiPoint3 v{ sv.pos.x, sv.pos.y, sv.pos.z };
+				RE::NiPoint3       P{};
+				for (int j = 0; j < 4; ++j) {
+					if (sv.bone[j] >= 0) {
+						P += (m[sv.bone[j]] * v) * sv.w[j];
+					}
 				}
 				P = P / tw;
 				if (cloth) {
@@ -265,7 +291,7 @@ namespace settle::hug
 					continue;
 				}
 				// skin of the hips and legs only (dominant bone on a leg, or the pelvis/buttocks)
-				if (legBone[dom] && out.surface.Add(F(P))) {
+				if (out.surface.Add(F(P))) {
 					++used;
 				}
 			}
@@ -286,6 +312,10 @@ namespace settle::hug
 		}
 		// FSMP's createOrUpdateSystem: every Havok bone's node gets its reference-pose local, the skeleton is updated,
 		// the system is read, then the saved locals are put back.
+		// The simulated bones' world transforms and every node's previousWorld (motion vectors) are not made again from the
+		// locals, so those are kept here and put back at the end: this runs right before the frame is drawn.
+		std::vector<std::pair<RE::NiAVObject*, std::pair<RE::NiTransform, RE::NiTransform>>> shown;
+		Shown(root, shown);
 		std::vector<std::pair<RE::NiAVObject*, RE::NiTransform>> saved;
 		saved.reserve(skel->bones.size());
 		for (std::int32_t i = 0; i < static_cast<std::int32_t>(skel->bones.size()) && i < static_cast<std::int32_t>(skel->referencePose.size()); ++i) {
@@ -308,6 +338,10 @@ namespace settle::hug
 			node->local = local;
 		}
 		root->Update(ud);
+		for (auto& [node, was] : shown) {
+			node->world = was.first;
+			node->previousWorld = was.second;
+		}
 		valid = true;
 	}
 
@@ -731,7 +765,7 @@ namespace settle::hug
 	}
 
 	Result Select(const smp::Model& m, const hdt::world::HugParams& p, RE::Actor* a_actor, const RefPose& pose,
-		const std::function<RE::NiAVObject*(const std::string&)>& resolve, const Live* a_live)
+		const std::function<RE::NiAVObject*(const std::string&)>& resolve)
 	{
 		static const char* kThigh[2] = { "NPC L Thigh [LThg]", "NPC R Thigh [RThg]" };
 		static const char* kCalf[2] = { "NPC L Calf [LClf]", "NPC R Calf [RClf]" };
@@ -785,7 +819,7 @@ namespace settle::hug
 				nodeOf[n] = node;
 			}
 		}
-		if (p.debug) {
+		if (p.debug >= 2) {
 			std::size_t shown = 0;
 			for (const auto& n : names) {
 				if (m.Dynamic(n) && shown++ < 3) {
@@ -934,7 +968,25 @@ namespace settle::hug
 			const auto ax = segB[s][1] - segA[s][1];
 			reachShin = std::max(reachShin, Dot(P - segA[s][1], ax) / std::max(Dot(ax, ax), 1.f));
 		}
-		if (!a_live && p.longSkirt > 0.f && reachShin > p.longSkirt) {
+		// what the freeze holds later: every lower-body cloth bone, with the leg bone it follows (or the pelvis above the hips)
+		for (const auto& b : dynamicBones) {
+			if (NodeUnder(node(b), kLeg, root) || isTail(b) || !lowerBodyChain(b)) {
+				continue;
+			}
+			float        t[2], d[2];
+			RE::NiPoint3 on;
+			const auto   P = at(node(b))->translate;
+			for (int s = 0; s < 2; ++s) {
+				d[s] = thighDist(P, s, t[s], on);
+			}
+			const auto  r = columnRoot(b);
+			const float colMean = colCount[r] ? colSum[r] / colCount[r] : (d[0] - d[1]);
+			const int   s = colMean <= 0.f ? 0 : 1;
+			if (auto* to = root->GetObjectByName(t[s] < p.tMin ? "NPC Pelvis [Pelv]" : (t[s] > p.kneeT && p.shinMax > 0.f) ? kCalf[s] : kThigh[s])) {
+				out.holds.push_back({ RE::NiPointer<RE::NiAVObject>(node(b)), RE::NiPointer<RE::NiAVObject>(to) });
+			}
+		}
+		if (p.longSkirt > 0.f && reachShin > p.longSkirt) {
 			out.longSkirt = true;
 			out.report = std::format("long skirt (cloth reaches {:.2f} down the shin > fHugLongSkirt {:.2f}): no hug, plain physics + seat collision", reachShin, p.longSkirt);
 			const bool wantLegs = p.size >= offsetof(hdt::world::HugParams, legCollider) + sizeof(float) && p.legCollider > 0.f;
@@ -966,7 +1018,7 @@ namespace settle::hug
 		std::uint32_t added = 0, dynamic = 0, upper = 0, leg = 0, outOfRange = 0, back = 0, pulled = 0, shin = 0, tails = 0;
 		std::string   detail, tag;
 		auto note = [&](const std::string& b, const char* what, const char* seg, float t, float d) {
-			if (p.debug) {
+			if (p.debug >= 2) {
 				detail += std::format("\n      {} {} t={:.2f} d={:.1f}: {}{}", b, seg, t, d, what, tag);
 			}
 		};
@@ -991,54 +1043,6 @@ namespace settle::hug
 			}
 			const auto* tr = at(node(b));
 			const auto  P = tr->translate;
-			if (a_live) {
-				// freeze: tie the bone rigidly to its leg (or the pelvis above the hips) where it has settled
-				float        ft[2], fd[2];
-				RE::NiPoint3 fon[2];
-				for (int s = 0; s < 2; ++s) {
-					fd[s] = thighDist(P, s, ft[s], fon[s]);
-				}
-				const auto  r = columnRoot(b);
-				const float colMean = colCount[r] ? colSum[r] / colCount[r] : (fd[0] - fd[1]);
-				const int   s = colMean <= 0.f ? 0 : 1;
-				const char* target = ft[s] < p.tMin ? "NPC Pelvis [Pelv]" : (ft[s] > p.kneeT && p.shinMax > 0.f) ? kCalf[s] : kThigh[s];
-				auto*       legNode = root->GetObjectByName(target);
-				const auto  liveA = a_live->find(node(b));
-				const auto  liveB = legNode ? a_live->find(legNode) : a_live->end();
-				const auto* refB = legNode ? at(legNode) : nullptr;
-				if (!legUsable(target) || liveA == a_live->end() || liveB == a_live->end() || !refB) {
-					++outOfRange;
-					note(b, "not frozen (no usable leg/pelvis bone)", "-", ft[s], fd[s]);
-					continue;
-				}
-				auto X = [](const RE::NiTransform& t) {
-					leg::Xf x;
-					for (int i = 0; i < 3; ++i) {
-						for (int j = 0; j < 3; ++j) {
-							x.m[i][j] = t.rotate.entry[i][j];
-						}
-					}
-					x.t = { t.translate.x, t.translate.y, t.translate.z };
-					return x;
-				};
-				leg::F3 lin, ang;
-				leg::FreezeLimits(X(*tr), X(*refB), X(liveA->second), X(liveB->second), lin, ang);
-				smp::Tie t;
-				t.boneA = b;
-				t.boneB = target;
-				t.equilibrium = { lin.x, lin.y, lin.z };
-				t.angularEquilibrium = { ang.x, ang.y, ang.z };
-				t.linearLimit = 0.0f;
-				t.angularLimit = 0.0f;
-				t.linearStiffness = p.linearStiffness;
-				t.angularStiffness = p.angularStiffness;
-				t.damping = p.damping;
-				out.ties.push_back(std::move(t));
-				usedLegs.insert(target);
-				++added;
-				note(b, "frozen", target, ft[s], fd[s]);
-				continue;
-			}
 			float        thighT[2], thighD[2];
 			RE::NiPoint3 thighOn[2];
 			for (int s = 0; s < 2; ++s) {
@@ -1151,7 +1155,7 @@ namespace settle::hug
 		if (legCap) {
 			legInfo = std::format("{} moves capped at the leg surface ({} skin points from {} skin shapes, {} cloth shapes)", capped,
 				legData.surface.Samples(), legData.skinShapes, legData.clothShapes);
-			if (p.debug) {
+			if (p.debug >= 2) {
 				for (const auto& line : legData.shapes) {
 					detail += "\n      [leg] " + line;
 				}

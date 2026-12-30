@@ -6,8 +6,8 @@ b() { # name src flags files
 	local n=$1 s=$2; shift 2; mkdir -p $O/$n
 	$CXX -I$T/mock -I$s/include -I$T -include $T/mock/PCH.h "$@" -o $O/$n/t || exit 1; }
 SAN="-fsanitize=address,undefined -fno-sanitize-recover=undefined"
-( b backend $S $SAN -DSETTLE_NEW backend_test.cpp mock/HugStub.cpp $S/src/OfficialWorld.cpp $S/src/SmpXml.cpp $S/src/MainQueue.cpp ) &
-( b plugin $S $SAN plugin_test.cpp mock/HugStub.cpp $S/src/main.cpp $S/src/OfficialWorld.cpp $S/src/SmpXml.cpp $S/src/MainQueue.cpp ) &
+( b backend $S $SAN -DSETTLE_NEW backend_test.cpp mock/HugStub.cpp mock/FsmpCallStub.cpp $S/src/OfficialWorld.cpp $S/src/SmpXml.cpp $S/src/MainQueue.cpp ) &
+( b plugin $S $SAN plugin_test.cpp mock/HugStub.cpp mock/FsmpCallStub.cpp $S/src/main.cpp $S/src/OfficialWorld.cpp $S/src/SmpXml.cpp $S/src/MainQueue.cpp ) &
 ( b unit $S $SAN unit_test.cpp $S/src/SmpXml.cpp ) &
 [ -n "$1" ] && ( b backend_old $1 $SAN backend_test.cpp mock/HugStub.cpp $1/src/OfficialWorld.cpp $1/src/SmpXml.cpp ) &
 wait

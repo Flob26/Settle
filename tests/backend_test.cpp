@@ -48,12 +48,32 @@ int main(int argc, char** argv)
 		Check(fsmp[a->id][0].sys.seat && std::fabs(TopOver(fsmp[a->id][0].sys, a->pos) - 34) < .1f, "seat under the actor");
 		HugOn(a); Run(1);
 		Check(fsmp[a->id][0].sys.ties == 1, "cloth tied");
+		const int built = rebuilds, held = heldFrames;
 		W->freezeSeatedHug(a->id); Run(1);
 		Check(fsmp[a->id][0].sys.ties == 1 && fsmp[a->id][0].sys.seat, "frozen with the seat");
+		Check(rebuilds == built && heldFrames - held >= 58, std::format("the freeze rebuilds nothing and holds the cloth still ({} frames of 60)", heldFrames - held));
 		W->removeCollider(h); W->setSeatedHug(a->id, nullptr, nullptr, 0); Run(3);
 		Check(AllHome(a), "back on its own file after standing up");
 		Check(SettleNodes(a->root.get()) == 0, "no Settle mesh left on the actor");
-		Check(resetsDone == 1, "one clean restart");
+		Check(resetsDone == 0, "no reset: the cloth hangs freely");
+		h = Seat(a, Plate(0, 0, 34, 20), a->pos); HugOn(a); Run(1);
+		clothSwing = 30; W->removeCollider(h); W->setSeatedHug(a->id, nullptr, nullptr, 0);
+		a->st.s = RE::SIT_SLEEP_STATE::kWantToStand; Run(3);
+		Check(resetsDone == 0, "no reset while getting up");
+		a->st.s = RE::SIT_SLEEP_STATE::kNormal; Run(3);
+		Check(resetsDone == 1, "one reset once standing with the cloth caught");
+		clothSwing = 5;
+	}
+	std::cout << "A2 the same through the script engine\n";
+	{
+		const int errors[] = { renderErrors, motionErrors, standingSeen };
+		const bool was = std::exchange(direct, false);
+		auto* a = MakeActor(0x111, { 150, 0, 0 }, { dress });
+		auto  h = Seat(a, Plate(0, 0, 34, 20), a->pos); HugOn(a); Run(1);
+		W->freezeSeatedHug(a->id); Run(1); W->removeCollider(h); W->setSeatedHug(a->id, nullptr, nullptr, 0); Run(3);
+		Check(AllHome(a), "works");
+		direct = was;
+		if (was) { renderErrors = errors[0]; motionErrors = errors[1]; standingSeen = errors[2]; }
 	}
 	std::cout << "B from one chair straight to another\n";
 	{
@@ -111,14 +131,13 @@ int main(int argc, char** argv)
 		Seat(a, t, a->pos); Run(1);
 		Check(std::fabs(TopOver(fsmp[a->id][0].sys, a->pos) - 34) < .1f, "the part under the actor is kept");
 	}
-	std::cout << "G the script engine refuses a freeze\n";
+	std::cout << "G FSMP refuses the swap for the hug\n";
 	{
 		auto* a = MakeActor(0x109, { 900, 0, 0 }, { dress });
-		auto  h = Seat(a, Plate(0, 0, 34, 20), a->pos); HugOn(a); Run(1);
-		W->freezeSeatedHug(a->id); Frame();
-		for (auto& c : RE::BSScript::Internal::VirtualMachine::GetSingleton()->calls) c.args.a = "meshes\\nothing.xml";
+		auto  h = Seat(a, Plate(0, 0, 34, 20), a->pos); Run(1);
+		refuse = 1; HugOn(a);
 		Run(6);
-		Check(fsmp[a->id][0].sys.seat, "still has its seat");
+		Check(refuse == 0 && fsmp[a->id][0].sys.seat && fsmp[a->id][0].sys.ties == 1, "has its seat and hug a little later");
 		W->removeCollider(h); W->setSeatedHug(a->id, nullptr, nullptr, 0); Run(8);
 		Check(AllHome(a) && SettleNodes(a->root.get()) == 0, "back home after standing up");
 	}
@@ -149,6 +168,13 @@ int main(int argc, char** argv)
 		Load3D(a, { dress }); Run(8);
 		Check(AllHome(a) && SettleNodes(a->root.get()) == 0, "new 3D: clean");
 	}
+	std::cout << "I2 a save loads while seated, same 3D\n";
+	{
+		auto* a = MakeActor(0x10C, { 1200, 0, 0 }, { dress });
+		Seat(a, Plate(0, 0, 34, 20), a->pos); HugOn(a); Run(2);
+		W->removeAll(); settle::official::OnSaveLoaded(); Run(10);
+		Check(AllHome(a) && SettleNodes(a->root.get()) == 0, "back on its own file");
+	}
 	std::cout << "J 30 people sit down at once (cost)\n";
 	{
 		std::vector<std::pair<RE::Actor*, hdt::world::Handle>> g;
@@ -156,7 +182,8 @@ int main(int argc, char** argv)
 		RE::Actor::inventoryPasses = 0; RE::BSResourceNiBinaryStream::reads = 0;
 		for (auto& [a, h] : g) h = Seat(a, Plate(0, 0, 34, 20), a->pos);
 		int most = 0;
-		for (int i = 0; i < 120; ++i) { const int n = RE::BSScript::Internal::VirtualMachine::GetSingleton()->dispatched; Frame(); most = std::max(most, RE::BSScript::Internal::VirtualMachine::GetSingleton()->dispatched - n); }
+		for (int i = 0; i < 120; ++i) { const int n = rebuilds; Frame(); most = std::max(most, rebuilds - n); }
+		Check(most == 1, std::format("never more than one rebuild in a frame ({})", most));
 		bool all = true; for (auto& [a, h] : g) { HugOn(a); all &= fsmp[a->id][0].sys.seat; }
 		Check(all, "everyone has a seat");
 		std::cout << "        inventory passes " << RE::Actor::inventoryPasses << ", physics files read " << RE::BSResourceNiBinaryStream::reads << ", most swaps sent in one later frame " << most << "\n";
@@ -195,7 +222,11 @@ int main(int argc, char** argv)
 		Check(bad == 0, std::format("seated: right seat after things calm down ({} wrong of up to 60)", bad));
 		Check(dirty == 0, std::format("standing: clean after things calm down ({} not)", dirty));
 	}
+	if (direct) {
+	Check(directCalls > 100 && standingSeen == 0, std::format("nobody could be drawn standing during a rebuild ({} of {})", standingSeen, directCalls));
 	Check(renderErrors == 0, std::format("cloth always drawn where FSMP put it ({} times not)", renderErrors));
+	Check(motionErrors == 0, std::format("no reference pose left in the motion vectors ({} times)", motionErrors));
+	}
 	std::cout << "L DynamicHDT.pex missing\n";
 	{
 		auto& vm = *RE::BSScript::Internal::VirtualMachine::GetSingleton();

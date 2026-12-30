@@ -59,7 +59,7 @@ int main(int argc, char** argv)
 	Sit(a, c1, true, true);
 	Check(Sys(a).seat && std::fabs(TopOver(Sys(a), a->pos) - 34) < .2f, std::format("seat at 34 ({:.1f})", TopOver(Sys(a), a->pos)));
 	Run(1); Check(Sys(a).ties == 1, "hug on once seated");
-	Run(4); Check(Logged("cloth frozen where it settled (1 bones locked)") == 1, "frozen once");
+	Run(4); Check(Logged("cloth frozen where it settled (1 bones held)") == 1, "frozen once");
 	Run(10); Check(Logged("freeze requested") == 1, "and only once");
 	Check(TopOver(Sys(a), a->pos + RE::NiPoint3{ 24, 0, 0 }) < 0, "armrest left out");
 	Stand(a, c1); Run(3); Check(Home(a), "clean after standing up");
@@ -97,8 +97,8 @@ int main(int argc, char** argv)
 
 	std::cout << "8 nobody wearing SMP cloth costs anything\n";
 	auto* b = Npc(0x102, { 0, 50, 0 }, { pants });
-	auto& vm = *RE::BSScript::Internal::VirtualMachine::GetSingleton(); before = vm.dispatched;
-	Sit(b, c1); Run(5); Check(vm.dispatched == before, "no physics work");
+	auto& vm = *RE::BSScript::Internal::VirtualMachine::GetSingleton(); before = vm.dispatched + directCalls;
+	Sit(b, c1); Run(5); Check(vm.dispatched + directCalls == before, "no physics work");
 	Equip(b, dress); Run(6); Check(Sys(b).seat && Sys(b).ties == 1, "puts on SMP cloth while seated: gets it"); Stand(b, c1); Run(3); Check(Home(b), "clean");
 
 	std::cout << "9 riding\n";
@@ -148,7 +148,7 @@ int main(int argc, char** argv)
 		}
 	}
 	Check(wrong == 0, std::format("seated: right seat ({} wrong of up to 80)", wrong)); Check(dirty == 0, std::format("standing: clean ({} not)", dirty));
-	Check(renderErrors == 0, "cloth always drawn where FSMP put it");
+	if (direct) Check(renderErrors == 0 && standingSeen == 0, "cloth always drawn where FSMP put it");
 	Check(Logged("a Settle job failed") == 0, "no internal errors");
 	std::cout << passed << " passed, " << failed << " failed\n";
 	return failed != 0;

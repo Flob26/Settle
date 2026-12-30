@@ -441,7 +441,7 @@ namespace
 		else if (key == "fhugbacklift") h.backLift = v;
 		else if (key == "fhugpull") h.pull = v;
 		else if (key == "fhugsurface") h.surface = v;
-		else if (key == "bhugdebug") h.debug = v != 0.0f ? 1u : 0u;
+		else if (key == "bhugdebug") h.debug = v >= 2.0f ? 2u : v != 0.0f ? 1u : 0u;  // 2: also the slow reports
 		else if (key == "fhugshinmax") h.shinMax = v;
 		else if (key == "fhugshinsurface") h.shinSurface = v;
 		else if (key == "fhugpullfraction") h.pullFraction = v;
@@ -994,7 +994,7 @@ namespace
 				continue;  // PollSweep takes care of the ones that left
 			}
 			if (a.hug == Active::Hug::kOn) {
-				if (LoadSettings().hug.debug && a.reports < 3 && g_clock - a.hugAt >= (a.reports == 0 ? 0.25 : a.reports == 1 ? 1.0 : 2.0)) {
+				if (LoadSettings().hug.debug >= 2 && a.reports < 3 && g_clock - a.hugAt >= (a.reports == 0 ? 0.25 : a.reports == 1 ? 1.0 : 2.0)) {
 					++a.reports;
 					settle::official::QueueSeatReport(id, std::format("{:.2f} s after the hug turned on", g_clock - a.hugAt).c_str());
 				}

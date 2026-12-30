@@ -43,17 +43,24 @@ namespace settle::hug
 		std::vector<RE::NiPoint3> tris;
 	};
 
+	// A cloth bone and the leg bone (or pelvis) it is held to while the seated cloth is frozen.
+	struct Hold
+	{
+		RE::NiPointer<RE::NiAVObject> bone, to;
+		RE::NiTransform               offset{};  // the bone in to's space, set by the freeze
+	};
+
 	struct Result
 	{
 		std::vector<smp::Tie>    ties;
 		std::vector<std::string> legBones;  // leg bones the ties use (declare them unless the XML does)
 		std::string              report;
 		bool                     longSkirt = false;  // no hug (cloth reaches far down the shin)
+		std::vector<Hold>        holds;              // for the freeze
 		std::vector<Tube>        tubes;              // long skirts: leg collider tubes (HugParams::legCollider > 0)
 	};
 
 	// a_resolve maps an XML bone name to the actor's node (FSMP renames an outfit's own nodes when it merges them).
-	// With a_live (freeze), every lower-body cloth bone is tied rigidly to its leg (or the pelvis) where it is now.
 	Result Select(const smp::Model& a_model, const hdt::world::HugParams& p, RE::Actor* a_actor, const RefPose& a_pose,
-		const std::function<RE::NiAVObject*(const std::string&)>& a_resolve, const Live* a_live = nullptr);
+		const std::function<RE::NiAVObject*(const std::string&)>& a_resolve);
 }
