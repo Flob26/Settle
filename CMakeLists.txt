@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.22)
 
 # Settle - Seat Collision for SMP Cloth - Robert's SKSE plugin.
 # Address-library based (SE/AE); tested on 1.6.1170.
-project(Settle VERSION 2.0.1 LANGUAGES CXX)
+project(Settle VERSION 2.0.2 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -27,9 +27,16 @@ add_commonlibsse_plugin(${PROJECT_NAME}
 	NAME "Settle"
 	AUTHOR "Robert"
 	USE_ADDRESS_LIBRARY
-	SOURCES src/main.cpp src/OfficialWorld.cpp src/SmpXml.cpp src/Hug.cpp
+	SOURCES src/main.cpp src/MainQueue.cpp src/OfficialWorld.cpp src/SmpXml.cpp src/Hug.cpp
 )
 target_compile_features(${PROJECT_NAME} PRIVATE cxx_std_23)
-target_compile_definitions(${PROJECT_NAME} PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
+target_compile_definitions(${PROJECT_NAME} PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE
+	_DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR)  # std::mutex also with an older Visual C++ runtime on the player's PC
 target_include_directories(${PROJECT_NAME} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_precompile_headers(${PROJECT_NAME} PRIVATE include/PCH.h)
+
+if(MSVC)
+	target_compile_options(${PROJECT_NAME} PRIVATE /W4 /Zi)
+	# a PDB for every release build: without it a crash log cannot be read. Keep it with the package, do not ship it.
+	target_link_options(${PROJECT_NAME} PRIVATE /DEBUG /OPT:REF /OPT:ICF)
+endif()

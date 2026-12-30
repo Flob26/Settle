@@ -1,7 +1,8 @@
 #include "OfficialWorld.h"
-#include <deque>
 
 #include "Hug.h"
+#include "MainQueue.h"
+#include "SeatMesh.h"
 #include "SmpXml.h"
 
 namespace settle::official
@@ -29,8 +30,7 @@ namespace settle::official
 			return s;
 		}
 
-		// ---------------------------------------------------------------- [perf] timing (measurement build)
-		// Main thread only (Apply, Freeze, swap callbacks and the late-frame hook all run there).
+		// ---------------------------------------------------------------- [perf] timing (only with bHugDebug)
 		using PerfClock = std::chrono::steady_clock;
 		struct PerfEvent
 		{
@@ -47,6 +47,9 @@ namespace settle::official
 		}
 		void PerfNote(std::string a_what)
 		{
+			if (!g_perfLog) {
+				return;
+			}
 			g_perf.push_back({ PerfClock::now(), std::move(a_what) });
 			while (g_perf.size() > 64) {
 				g_perf.pop_front();
@@ -115,12 +118,105 @@ namespace settle::official
 			return text;
 		}
 
-		// Physics XML paths of the actor's worn SMP items, exactly as written in their NIFs (= the path FSMP stored).
-		// FSMP reads the marker from the armor model before the engine attaches it, so it is not on the actor's 3D:
-		// load each worn armor addon's NIF ourselves (cached by the model database).
-		std::vector<std::string> WornPhysicsPaths(RE::Actor* a_actor, std::vector<RE::TESObjectARMA*>* a_armas = nullptr)
+		// ---------------------------------------------------------------- off switch
+		// Without DynamicHDT.pex (or with an FSMP too old for it) no physics file can be swapped. Calling a script that
+		// is not there again and again is also the one thing the crash report from a 1.5.97 user had in common with it, so
+		// Settle stops for the session instead: one line in the log, one message in the game.
+		bool        g_off = false;
+		std::string g_notice;  // shown once in the game's corner
+
+		bool        g_loading = false;  // the old game is being put away: a refused call means nothing then
+		int         g_refused = 0;      // script calls in a row that could not even be sent
+
+		void DropEverything();
+
+		void TurnOff(const char* a_log, const char* a_notice)
 		{
-			std::vector<std::string> out;
+			if (g_off) {
+				return;
+			}
+			g_off = true;
+			g_notice = a_notice;
+			SKSE::log::error("{} Settle is OFF until the game is restarted.", a_log);
+			mainq::Post([]() { DropEverything(); });
+		}
+
+		// Whether a DynamicHDT call was taken by the script engine. Two refusals in a row: it is not going to work.
+		bool Called(bool a_ok, const char* a_function)
+		{
+			if (a_ok) {
+				g_refused = 0;
+			} else if (!g_loading) {
+				SKSE::log::error("DynamicHDT.{} could not be called", a_function);
+				if (++g_refused >= 2) {
+					TurnOff("Faster HDT-SMP's DynamicHDT script does not answer (missing, or overwritten by an older one?).",
+						"Settle is off: Faster HDT-SMP's DynamicHDT script is missing or too old.");
+				}
+			}
+			return a_ok;
+		}
+
+		// ---------------------------------------------------------------- what the actor wears
+
+		// The armor the actor wears. One pass over the inventory's changed entries, where everything worn is listed.
+		// (Actor::GetWornArmor copies the whole inventory for every slot it is asked about: 32 slots, twice per change and
+		// twice a second for riders in 2.0.1.)
+		std::vector<RE::TESObjectARMO*> WornArmor(RE::Actor* a_actor)
+		{
+			std::vector<RE::TESObjectARMO*> out;
+			auto* changes = a_actor ? a_actor->GetInventoryChanges() : nullptr;
+			if (!changes || !changes->entryList) {
+				return out;
+			}
+			for (auto* entry : *changes->entryList) {
+				auto* object = entry ? entry->object : nullptr;
+				auto* armo = object ? object->As<RE::TESObjectARMO>() : nullptr;
+				if (armo && entry->IsWorn() && std::ranges::find(out, armo) == out.end()) {
+					out.push_back(armo);
+				}
+			}
+			std::ranges::sort(out, {}, [](const RE::TESObjectARMO* a) { return a->GetFormID(); });
+			return out;
+		}
+
+		std::vector<RE::FormID> FormIDs(const std::vector<RE::TESObjectARMO*>& a_armor)
+		{
+			std::vector<RE::FormID> out;
+			for (const auto* a : a_armor) {
+				out.push_back(a->GetFormID());
+			}
+			return out;
+		}
+
+		// The physics path a worn model names, exactly as written in its NIF (= the path FSMP stored); empty for models
+		// without physics. FSMP reads the marker from the armor model before the engine attaches it, so it is not on the
+		// actor's 3D: the NIF is loaded once here and the answer kept.
+		std::unordered_map<std::string, std::string> g_modelPhysics;  // by lower-case model path; cleared on a save load
+
+		const std::string& ModelPhysics(const char* a_model)
+		{
+			static const std::string none;
+			auto                     key = Lower(a_model);
+			if (auto it = g_modelPhysics.find(key); it != g_modelPhysics.end()) {
+				return it->second;
+			}
+			RE::NiPointer<RE::NiNode>             root;
+			const RE::BSModelDB::DBTraits::ArgsType args{};
+			if (RE::BSModelDB::Demand(a_model, root, args) != RE::BSResource::ErrorCode::kNone || !root) {
+				return none;
+			}
+			return g_modelPhysics.emplace(std::move(key), FindMarker(root.get())).first->second;
+		}
+
+		struct WornPhysics
+		{
+			std::string path;
+			int         copies = 1;  // worn pieces that name the same file
+		};
+
+		std::vector<WornPhysics> WornPhysicsPaths(RE::Actor* a_actor, const std::vector<RE::TESObjectARMO*>& a_armor)
+		{
+			std::vector<WornPhysics> out;
 			auto* base = a_actor ? a_actor->GetActorBase() : nullptr;
 			if (!base) {
 				return out;
@@ -128,13 +224,7 @@ namespace settle::official
 			const auto sex = base->GetSex() == RE::SEX::kFemale ? RE::SEX::kFemale : RE::SEX::kMale;
 			const auto other = sex == RE::SEX::kFemale ? RE::SEX::kMale : RE::SEX::kFemale;
 			auto* race = a_actor->GetRace();
-			std::vector<RE::TESObjectARMO*> seen;
-			for (std::uint32_t bit = 0; bit < 32; ++bit) {
-				auto* armo = a_actor->GetWornArmor(static_cast<RE::BGSBipedObjectForm::BipedObjectSlot>(1u << bit));
-				if (!armo || std::ranges::find(seen, armo) != seen.end()) {
-					continue;
-				}
-				seen.push_back(armo);
+			for (auto* armo : a_armor) {
 				for (auto* arma : armo->armorAddons) {
 					if (!arma || (race && !arma->IsValidRace(race))) {
 						continue;
@@ -146,49 +236,134 @@ namespace settle::official
 					if (!model || !*model) {
 						continue;
 					}
-					RE::NiPointer<RE::NiNode> root;
-					const RE::BSModelDB::DBTraits::ArgsType args{};
-					if (RE::BSModelDB::Demand(model, root, args) != RE::BSResource::ErrorCode::kNone || !root) {
+					const auto& path = ModelPhysics(model);
+					if (path.empty()) {
 						continue;
 					}
-					auto path = FindMarker(root.get());
-					if (!path.empty() && std::ranges::find(out, path) == out.end()) {
-						out.push_back(std::move(path));
-						if (a_armas) {
-							a_armas->push_back(arma);
-						}
+					if (auto it = std::ranges::find(out, path, &WornPhysics::path); it != out.end()) {
+						++it->copies;
+					} else {
+						out.push_back({ path, 1 });
 					}
 				}
 			}
 			return out;
 		}
 
-		// ---------------------------------------------------------------- the XML copy
+		// ---------------------------------------------------------------- the physics files
 
-		// Name of the first cloth shape the XML declares (per-vertex-shape first, else per-triangle-shape):
-		// used to find the outfit's node in the actor's 3D.
-		std::string FirstShapeName(const std::string& a_xml)
+		struct Physics
 		{
-			for (const char* tag : { "<per-vertex-shape", "<per-triangle-shape" }) {
-				std::size_t pos = 0;
-				while ((pos = a_xml.find(tag, pos)) != std::string::npos) {
-					const auto end = a_xml.find('>', pos);
-					const auto n = a_xml.find("name=\"", pos);
-					pos += 1;
-					if (end == std::string::npos || n == std::string::npos || n > end) {
-						continue;
-					}
-					const auto q = a_xml.find('"', n + 6);
-					if (q == std::string::npos || q > end) {
-						continue;
-					}
-					auto name = a_xml.substr(n + 6, q - n - 6);
-					if (name != kSeatShape) {
-						return name;
+			std::string text;
+			smp::Model  model;
+		};
+
+		struct CachedPhysics
+		{
+			std::shared_ptr<const Physics> physics;
+			PerfClock::time_point          at;
+		};
+		std::unordered_map<std::string, CachedPhysics> g_physics;  // by lower-case path
+
+		// An outfit's physics file, read and parsed. Kept for 30 s: sitting down needs it three times (seat, hug, freeze),
+		// and a room of guests in the same outfit shares it. nullptr if it is not a readable physics file.
+		std::shared_ptr<const Physics> LoadPhysics(const std::string& a_path)
+		{
+			const auto now = PerfClock::now();
+			std::erase_if(g_physics, [&](const auto& kv) { return now - kv.second.at > std::chrono::seconds(30); });
+			const auto key = Lower(a_path);
+			if (auto it = g_physics.find(key); it != g_physics.end()) {
+				return it->second.physics;
+			}
+			std::shared_ptr<const Physics> result;
+			if (auto text = ReadThroughGame(a_path)) {
+				auto p = std::make_shared<Physics>();
+				p->text = std::move(*text);
+				p->model = smp::Parse(p->text);
+				if (p->model.patterns) {
+					SKSE::log::info("    '{}' uses FSMP <pattern> macros: the bones they make are not tied to the legs", a_path);
+				}
+				if (p->model.ok) {
+					result = std::move(p);
+				}
+			}
+			g_physics[key] = { result, now };
+			return result;
+		}
+
+		// Is a_what the object a_root or somewhere below it? (By address: a_what may be long gone from the scene.)
+		bool Contains(RE::NiAVObject* a_root, const RE::NiAVObject* a_what, int a_depth = 0)
+		{
+			if (!a_root || a_depth > 256) {
+				return false;
+			}
+			if (a_root == a_what) {
+				return true;
+			}
+			if (auto* node = a_root->AsNode()) {
+				for (auto& child : node->GetChildren()) {
+					if (Contains(child.get(), a_what, a_depth + 1)) {
+						return true;
 					}
 				}
 			}
-			return {};
+			return false;
+		}
+
+		// Where a worn item hangs in the actor's 3D: the nodes that hold the shapes its physics file names, best match
+		// first, at most a_want of them, each with one of those shapes. Another worn item can use the same shape names
+		// ("Skirt"), and a file shared by several outfits also names shapes this one does not have.
+		std::vector<RE::NiAVObject*> FindItem(RE::NiAVObject* a_root, const smp::Model& a_model, std::size_t a_want, const std::vector<RE::NiNode*>& a_taken)
+		{
+			struct Place
+			{
+				RE::NiNode*                     parent;
+				RE::NiAVObject*                 shape;
+				std::unordered_set<std::string> names;
+				bool                            taken;
+			};
+			std::unordered_set<std::string> wanted;
+			for (const auto& sh : a_model.shapes) {
+				if (!sh.name.empty() && !sh.name.starts_with("Settle")) {
+					wanted.insert(Lower(sh.name));
+				}
+			}
+			std::vector<Place> places;
+			auto walk = [&](auto& self, RE::NiAVObject* a_obj, int a_depth) -> void {
+				if (!a_obj || a_depth > 256) {
+					return;
+				}
+				if (auto* node = a_obj->AsNode()) {
+					for (auto& child : node->GetChildren()) {
+						self(self, child.get(), a_depth + 1);
+					}
+					return;
+				}
+				if (!a_obj->parent || !a_obj->AsGeometry() || !a_obj->name.c_str()) {
+					return;
+				}
+				auto name = Lower(a_obj->name.c_str());
+				if (!wanted.contains(name)) {
+					return;
+				}
+				auto it = std::ranges::find(places, a_obj->parent, &Place::parent);
+				if (it == places.end()) {
+					places.push_back({ a_obj->parent, a_obj, {}, std::ranges::find(a_taken, a_obj->parent) != a_taken.end() });
+					it = std::prev(places.end());
+				}
+				it->names.insert(std::move(name));
+			};
+			walk(walk, a_root, 0);
+			std::ranges::stable_sort(places, [](const Place& a, const Place& b) {
+				return a.names.size() != b.names.size() ? a.names.size() > b.names.size() : a.taken < b.taken;
+			});
+			std::vector<RE::NiAVObject*> out;
+			for (const auto& p : places) {
+				if (out.size() < a_want) {
+					out.push_back(p.shape);
+				}
+			}
+			return out;
 		}
 
 		// ---------------------------------------------------------------- the seat mesh
@@ -216,10 +391,15 @@ namespace settle::official
 		}
 
 		// A hidden clone of the template holding a_tris triangles (positions in the anchor's space), skinned to a_anchor.
-		RE::NiPointer<RE::BSDynamicTriShape> MakeSeat(RE::NiNode* a_anchor, const std::vector<RE::NiPoint3>& a_soup, const char* a_name = kSeatShape)
+		RE::NiPointer<RE::BSDynamicTriShape> MakeSeat(RE::NiNode* a_anchor, std::vector<RE::NiPoint3> a_soup, const char* a_name = kSeatShape)
 		{
-			const auto tris = static_cast<std::uint32_t>(a_soup.size() / 3);
 			std::uint32_t capacity = 0;
+			// more than the biggest template holds: keep what is nearest to the actor (2.0.1 kept the first ones in the
+			// furniture's own order, which could leave out the part the actor sits on)
+			if (const auto left = seat::KeepNearest(a_soup, kTemplates[std::size(kTemplates) - 1].tris, {})) {
+				SKSE::log::info("    furniture has {} more triangles than the seat holds: the farthest are left out", left);
+			}
+			const auto tris = static_cast<std::uint32_t>(a_soup.size() / 3);
 			auto* tmpl = Template(tris, capacity);
 			if (!tmpl) {
 				SKSE::log::error("    seat template meshes\\{} missing or broken: is Settle installed completely?", kTemplateNif);
@@ -289,9 +469,6 @@ namespace settle::official
 					v[i * 4 + 2] = p.z;
 				}
 			}
-			if (tris > capacity) {
-				SKSE::log::warn("    seat has {} triangles, the template holds {}: extra triangles left out", tris, capacity);
-			}
 			seat->SetAppCulled(true);
 			return seat;
 		}
@@ -306,7 +483,7 @@ namespace settle::official
 			{
 				const bool ok = a_result.IsBool() && a_result.GetBool();
 				auto fn = then;
-				SKSE::GetTaskInterface()->AddTask([fn, ok]() { fn(ok); });
+				mainq::Post([fn, ok]() { fn(ok); });
 			}
 			void SetObject(const RE::BSTSmartPointer<RE::BSScript::Object>&) override {}
 
@@ -318,12 +495,12 @@ namespace settle::official
 		bool SwapOnce(RE::Actor* a_actor, const std::string& a_old, const std::string& a_new, std::function<void(bool)> a_then)
 		{
 			auto* vm = RE::BSScript::Internal::VirtualMachine::GetSingleton();
-			if (!vm || !a_actor) {
+			if (!vm || !a_actor || g_off) {
 				return false;
 			}
 			auto* args = RE::MakeFunctionArguments(std::move(a_actor), RE::BSFixedString(a_old.c_str()), RE::BSFixedString(a_new.c_str()), false, false);
 			RE::BSTSmartPointer<RE::BSScript::IStackCallbackFunctor> cb(new SwapCallback(std::move(a_then)));
-			return vm->DispatchStaticCall("DynamicHDT", "SwapPhysicsFile", args, cb);
+			return Called(vm->DispatchStaticCall("DynamicHDT", "SwapPhysicsFile", args, cb), "SwapPhysicsFile");
 		}
 
 		// FSMP tracks the player's worn items twice: on the 3rd-person and on the 1st-person skeleton (both owned by
@@ -331,16 +508,18 @@ namespace settle::official
 		// SwapPhysicsFileImpl), and which one comes first depends on load order of the skeletons: after loading a save
 		// the 1st-person copy can come first, so the visible 3rd-person item kept its old file (riding: ground plane
 		// still there; sitting: no seat). So the swap is repeated until no item with the old path is left (the next call
-		// returns false), at most 3 times. a_then gets the first call's result.
+		// returns false), at most a_max times. a_then gets the first call's result.
+		// It also stops at the first matching ITEM, so for anyone wearing several pieces that share one file the swap is
+		// repeated once per piece.
 		// The repeats run a few frames later; if a newer swap of the same item started meanwhile (a_latest returns the
 		// item's path Settle wants now), the lagging skeleton is moved straight to that path instead, so both
 		// skeletons always end on the newest file.
 		using Latest = std::function<std::string()>;
 
-		void SwapRest(RE::FormID a_id, std::string a_old, std::string a_new, int a_n, Latest a_latest)
+		void SwapRest(RE::FormID a_id, std::string a_old, std::string a_new, int a_n, int a_max, Latest a_latest)
 		{
 			auto* actor = RE::TESForm::LookupByID<RE::Actor>(a_id);
-			if (!actor || a_n > 3) {
+			if (!actor || a_n > a_max) {
 				return;
 			}
 			if (a_latest) {
@@ -353,15 +532,15 @@ namespace settle::official
 					a_new = std::move(now);
 				}
 			}
-			SwapOnce(actor, a_old, a_new, [a_id, a_old, a_new, a_n, a_latest](bool ok) {
+			SwapOnce(actor, a_old, a_new, [a_id, a_old, a_new, a_n, a_max, a_latest](bool ok) {
 				if (ok) {
-					SKSE::log::info("    {:08X}: '{}' -> '{}': also swapped on another skeleton ({})", a_id, a_old, a_new, a_n);
-					SwapRest(a_id, a_old, a_new, a_n + 1, a_latest);
+					SKSE::log::info("    {:08X}: '{}' -> '{}': also swapped on another piece or skeleton ({})", a_id, a_old, a_new, a_n);
+					SwapRest(a_id, a_old, a_new, a_n + 1, a_max, a_latest);
 				}
 			});
 		}
 
-		bool Swap(RE::Actor* a_actor, const std::string& a_old, const std::string& a_new, std::function<void(bool)> a_then, Latest a_latest = {})
+		bool Swap(RE::Actor* a_actor, const std::string& a_old, const std::string& a_new, std::function<void(bool)> a_then, Latest a_latest, int a_copies)
 		{
 			if (!a_actor) {
 				return false;
@@ -369,14 +548,15 @@ namespace settle::official
 			const auto id = a_actor->GetFormID();
 			const auto t0 = PerfClock::now();
 			PerfNote(std::format("{:08X} swap sent", id));
-			return SwapOnce(a_actor, a_old, a_new, [id, t0, a_old, a_new, then = std::move(a_then), latest = std::move(a_latest)](bool ok) {
+			const int max = id == 0x14 ? std::max(3, a_copies * 2 + 1) : a_copies;  // the player: also the 1st-person skeleton
+			return SwapOnce(a_actor, a_old, a_new, [id, t0, a_old, a_new, max, then = std::move(a_then), latest = std::move(a_latest)](bool ok) {
 				const double ms = Ms(t0, PerfClock::now());
 				if (g_perfLog) {
 					SKSE::log::info("[perf] {:08X} FSMP answered the swap after {:.0f} ms ({})", id, ms, ok ? "ok" : "failed");
 				}
 				PerfNote(std::format("{:08X} swap answered after {:.0f} ms", id, ms));
-				if (ok && id == 0x14) {  // only the player has a second (1st-person) skeleton carrying the outfit
-					SwapRest(id, a_old, a_new, 2, latest);
+				if (ok && max > 1) {
+					SwapRest(id, a_old, a_new, 2, max, latest);
 				}
 				then(ok);
 			});
@@ -445,15 +625,19 @@ namespace settle::official
 
 		// The outfit's body colliders: per-triangle shapes (not ground) whose mesh on the actor is skinned only to
 		// kinematic bones (no simulated cloth bone), i.e. the invisible body proxy the cloth rests on.
-		std::vector<std::string> BodyShapes(const smp::Model& a_model, RE::NiAVObject* a_root3D)
+		std::vector<std::string> BodyShapes(const smp::Model& a_model, RE::NiAVObject* a_item, RE::NiAVObject* a_root3D)
 		{
 			std::vector<std::string> out;
 			for (const auto& sh : a_model.shapes) {
-				if (sh.kind != "per-triangle-shape" || sh.name.starts_with("Settle") || sh.name.find("VirtualGround") != std::string::npos ||
-					std::ranges::find(sh.tags, "ground") != sh.tags.end()) {
+				if (sh.kind != "per-triangle-shape" || sh.name.starts_with("Settle") || sh.Ground()) {
 					continue;
 				}
-				auto* geom = a_root3D ? a_root3D->GetObjectByName(RE::BSFixedString(sh.name.c_str())) : nullptr;
+				// the item's own mesh first: another worn item can have a shape of the same name
+				const RE::BSFixedString name(sh.name.c_str());
+				auto*                   geom = a_item ? a_item->GetObjectByName(name) : nullptr;
+				if (!geom) {
+					geom = a_root3D ? a_root3D->GetObjectByName(name) : nullptr;
+				}
 				geom = geom ? geom->AsGeometry() : nullptr;
 				auto* skin = geom ? geom->AsGeometry()->GetGeometryRuntimeData().skinInstance.get() : nullptr;
 				auto* data = skin ? skin->skinData.get() : nullptr;
@@ -479,27 +663,50 @@ namespace settle::official
 
 		// ---------------------------------------------------------------- the backend
 
-		bool g_lateFrameHook = false;
 		float g_bodyMargin = 1.0f;  // last fHugBodyMargin seen (the seat-only swap at sit start has no hug params yet)
 		// bumped after every loaded save: swaps queued before it may have been dropped by the script VM without a callback
 		std::uint32_t g_loadGen = 1;
+
+		// A mesh Settle hung under a worn item (seat, leg tube).
+		struct Clone
+		{
+			RE::NiPointer<RE::NiNode>            parent;
+			RE::NiPointer<RE::BSDynamicTriShape> mesh;
+		};
+		void Detach(std::vector<Clone>& a_clones)
+		{
+			for (auto& c : a_clones) {
+				if (c.parent && c.mesh && c.mesh->parent == c.parent.get()) {
+					c.parent->DetachChild(c.mesh.get());
+				}
+			}
+			a_clones.clear();
+		}
 
 		struct Item
 		{
 			std::string                          nif;       // physics path in the NIF (what FSMP loaded first)
 			std::string                          standing;  // path outside the seat (the NIF's, or a Settle seat-swap file)
 			std::string                          current;   // path FSMP has now (as far as we asked it)
-			RE::NiPointer<RE::NiNode>            parent;    // where the seat clone hangs
-			RE::NiPointer<RE::BSDynamicTriShape> seat;
-			std::vector<RE::NiPointer<RE::BSDynamicTriShape>> legs;  // leg collider tubes (long skirts)
+			int                                  copies = 1;  // worn pieces that use this same file
+			std::vector<Clone>                   seats;     // one under each of them
+			std::vector<Clone>                   legs;      // leg collider tubes (long skirts)
 			std::vector<std::string>             legNames;
 			std::vector<std::string>             legBones;  // their bones, for the XML
 			std::uint32_t                        ties = 0;
-			std::string                          shapeName;  // its first cloth shape (to notice FSMP rebuilding it)
-			RE::NiPointer<RE::NiAVObject>        shapeNode;  // that shape's node when Settle last applied
+			RE::NiPointer<RE::NiAVObject>        shape;     // one of its meshes on the actor when Settle last applied (to notice FSMP rebuilding it)
+			int                                  missing = 0;  // Applies in a row that found none (3D not attached yet)
 			std::uint32_t                        loadGen = 0;  // g_loadGen when this item was last checked against 'ran'
 			bool                                 uncertain = false;  // which file FSMP runs is not known (see Apply)
 			int                                  ranRetries = 0;     // swaps from the last confirmed file that failed (OnSwapFailed)
+
+			void DropClones()
+			{
+				Detach(seats);
+				Detach(legs);
+				legNames.clear();
+				legBones.clear();
+			}
 		};
 
 		struct ActorState
@@ -510,6 +717,7 @@ namespace settle::official
 			hdt::world::Handle               handle = 0;
 			float                            margin = 1.0f, penetration = 0.0f;
 			std::vector<RE::NiPoint3>        soup;  // seat triangles in the actor's NPC Root space
+			std::uint64_t                    seatId = 0;  // hash of soup
 			RE::NiPointer<RE::NiNode>        npcRoot;
 			bool                             hugOn = false;
 			hdt::world::HugParams            hug{};
@@ -517,6 +725,7 @@ namespace settle::official
 			std::map<std::string, Item>      items;  // by lower-case NIF path
 			bool                             applyQueued = false;
 			bool                             frozen = false;  // the seated cloth is locked where it settled
+			bool                             freezeTried = false;  // since the last change (nothing may have been lockable)
 			// Refresh (riding poll): what the outfit looked like at the last Apply, to notice re-equips / 3D reloads
 			RE::NiAVObject*                  root3D = nullptr;
 			std::vector<RE::FormID>          wornArmor;
@@ -524,6 +733,7 @@ namespace settle::official
 			bool                             retry = false;  // a swap failed: apply again
 			int                              retries = 0;
 			int                              pending = 0;        // swaps sent and not answered yet
+			std::chrono::steady_clock::time_point pendingSince{};  // the last one sent
 			bool                             awaiting3D = false;  // unloaded with an item maybe still on a Settle copy
 			std::chrono::steady_clock::time_point applyAt{};     // apply again at this time (WatchReturns)
 		};
@@ -630,7 +840,7 @@ namespace settle::official
 
 			hdt::world::Handle addCollider(const hdt::world::ColliderDesc& d) override
 			{
-				if (!d.positions || !d.indices || d.triangleCount == 0 || d.ownerFormID == 0) {
+				if (g_off || !d.positions || !d.indices || d.triangleCount == 0 || d.ownerFormID == 0) {
 					return 0;
 				}
 				auto* actor = RE::TESForm::LookupByID<RE::Actor>(d.ownerFormID);
@@ -645,10 +855,10 @@ namespace settle::official
 					return 0;
 				}
 				auto& st = State(d.ownerFormID);
-				if (st.seatOn) {
-					DropSeat(st);
-				}
-				st.frozen = false;
+				// Straight from one chair to the next the old seat is still there: it must go, or the cloth would rest on the
+				// old chair's shape in the new place.
+				LeaveClones(st);
+				Unfreeze(st);
 				st.seatOn = true;
 				st.handle = next++;
 				st.margin = d.margin;
@@ -667,11 +877,17 @@ namespace settle::official
 					reach = std::max(reach, p.Length());
 					st.soup.push_back(p);
 				}
+				st.seatId = 14695981039346656037ull;
+				for (const auto& p : st.soup) {
+					for (const float v : { p.x, p.y, p.z }) {
+						st.seatId = (st.seatId ^ static_cast<std::uint64_t>(std::lround(v * 10.0f))) * 1099511628211ull;
+					}
+				}
 				if (reach > 190.0f) {
 					SKSE::log::warn("    seat reaches {:.0f} units from the actor's root: parts past 200 may be ignored by FSMP", reach);
 				}
 				handles[st.handle] = d.ownerFormID;
-				Apply(st, actor);
+				QueueApply(st);
 				if (d.friction != 0.5f && !warnedFriction) {
 					warnedFriction = true;
 					SKSE::log::info("    note: fFriction is not applied on official FSMP yet (the seat uses FSMP's default)");
@@ -695,13 +911,14 @@ namespace settle::official
 				}
 				s->second.seatOn = false;
 				s->second.handle = 0;
-				s->second.frozen = false;
+				Unfreeze(s->second);
 				QueueApply(s->second);  // standing up usually turns the hug off in the same frame: one swap for both
 				return true;
 			}
 
 			void removeAll() override
 			{
+				g_loading = true;
 				std::vector<RE::FormID> ids;
 				for (auto& [id, st] : actors) {
 					ids.push_back(id);
@@ -710,12 +927,13 @@ namespace settle::official
 					auto& st = actors[id];
 					st.seatOn = false;
 					st.hugOn = false;
-					st.frozen = false;
+					Unfreeze(st);
 					st.handle = 0;
 					if (auto* actor = RE::TESForm::LookupByID<RE::Actor>(id)) {
 						Apply(st, actor);
 					}
 				}
+				g_loading = false;
 				handles.clear();
 			}
 
@@ -724,7 +942,7 @@ namespace settle::official
 			bool swapPhysicsFile(std::uint32_t a_actor, const char* a_old, const char* a_new) override
 			{
 				auto* actor = RE::TESForm::LookupByID<RE::Actor>(a_actor);
-				if (!actor || !a_old || !a_new) {
+				if (g_off || !actor || !a_old || !a_new) {
 					return false;
 				}
 				// a Settle seat-swap pair (hand-made seated XML): it becomes the item's standing file
@@ -734,32 +952,41 @@ namespace settle::official
 						item.standing = a_new;
 						if (Lower(item.current) == Lower(a_old)) {
 							item.current = a_new;
-							return Swap(actor, a_old, a_new, Confirm(a_actor, key, a_old, a_new), LatestOf(a_actor, key));
+							return Swap(actor, a_old, a_new, Confirm(a_actor, key, a_old, a_new), LatestOf(a_actor, key), item.copies);
 						}
 						QueueApply(st);
 						return true;
 					}
 				}
-				// not tracked yet: remember it for the NIF path it replaces
+				// not tracked yet: remember it for the NIF path it replaces, if the actor wears it. (2.0.1 remembered every
+				// pair of the SeatSwap folder for everyone who sat, worn or not, and never forgot them.)
+				const auto worn = WornPhysicsPaths(actor, WornArmor(actor));
+				const auto w = std::ranges::find_if(worn, [&](const WornPhysics& x) { return Lower(x.path) == Lower(a_old); });
+				if (w == worn.end()) {
+					MaybeForget(a_actor);
+					return false;
+				}
 				Item item;
-				item.nif = a_old;
+				item.nif = w->path;
 				item.standing = a_new;
 				item.current = a_new;
-				st.items[Lower(a_old)] = item;
-				return Swap(actor, a_old, a_new, Confirm(a_actor, Lower(a_old), a_old, a_new), LatestOf(a_actor, Lower(a_old)));
+				item.copies = w->copies;
+				item.loadGen = g_loadGen;
+				st.items[Lower(w->path)] = item;
+				return Swap(actor, item.nif, a_new, Confirm(a_actor, Lower(item.nif), item.nif, a_new), LatestOf(a_actor, Lower(item.nif)), item.copies);
 			}
 
 			std::uint32_t setSeatedHug(std::uint32_t a_actor, const hdt::world::HugParams* params, const char* const* skipPaths, std::uint32_t skipCount) override
 			{
 				auto* actor = RE::TESForm::LookupByID<RE::Actor>(a_actor);
-				if (!actor) {
+				if (!actor || g_off) {
 					return 0;
 				}
 				auto& st = State(a_actor);
+				Unfreeze(st);
 				if (!params) {
 					st.hugOn = false;
 					st.seatedHug = false;
-					st.frozen = false;
 					QueueApply(st);
 					return 0;
 				}
@@ -775,10 +1002,10 @@ namespace settle::official
 						st.skip.insert(Lower(skipPaths[i]));
 					}
 				}
-				return Apply(st, actor);
+				QueueApply(st);
+				return 0;  // the ties are counted in the log when the change is made
 			}
 
-			// v4+ are not provided yet (Settle checks version() first)
 			// Freeze (fHugFreezeDelay after the hug): FSMP writes the simulated cloth bones' world transforms late in the
 			// frame (its FrameSync, hdtSkyrimPhysicsWorld.cpp) and the game's animation update overwrites them from the
 			// bind locals early in the next one, so the settled pose can only be read after FSMP's write. The request is
@@ -786,7 +1013,7 @@ namespace settle::official
 			std::uint32_t freezeSeatedHug(std::uint32_t a_actor) override
 			{
 				auto it = actors.find(a_actor);
-				if (it == actors.end() || !it->second.hugOn || it->second.frozen || !g_lateFrameHook) {
+				if (it == actors.end() || !it->second.hugOn || it->second.frozen || !mainq::Hooked()) {
 					return 0;
 				}
 				if (std::ranges::find(freezeQueue, a_actor) == freezeQueue.end()) {
@@ -829,9 +1056,31 @@ namespace settle::official
 						a_label == "at the freeze" ? std::format("freeze_{:%H%M%S}", std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now())).c_str() : nullptr));
 			}
 
+			// Every frame, right after FSMP wrote the cloth.
 			void OnLateFrame()
 			{
 				PerfFrame();
+				if (g_off) {
+					return;
+				}
+				// One actor's change per frame: a room full of people sitting down is spread out instead of one long frame.
+				while (!applyQueue.empty()) {
+					const auto id = applyQueue.front();
+					applyQueue.pop_front();
+					auto it = actors.find(id);
+					if (it == actors.end() || !it->second.applyQueued) {
+						continue;
+					}
+					it->second.applyQueued = false;
+					if (auto* actor = RE::TESForm::LookupByID<RE::Actor>(id)) {
+						Apply(it->second, actor);
+						break;
+					}
+					Forget(id);
+				}
+				if (g_off) {
+					return;
+				}
 				if (!resets.empty()) {
 					ResetStood();
 				}
@@ -868,6 +1117,7 @@ namespace settle::official
 					return 0;
 				}
 				auto& st = it->second;
+				st.freezeTried = true;
 				const auto perfStart = PerfClock::now();
 				struct FreezePerf
 				{
@@ -896,17 +1146,17 @@ namespace settle::official
 					}
 					NodeIndex nodes(root3D);
 					for (auto& [key, item] : st.items) {
-						if (Lower(item.current) == Lower(item.standing) && !item.seat) {
+						if (Lower(item.current) == Lower(item.standing) && item.seats.empty()) {
 							continue;  // left alone (no seat, no ties)
 						}
 						if (st.skip.contains(Lower(item.standing)) || st.skip.contains(Lower(item.nif))) {
 							continue;  // bIgnore / hand-made seated file: never tied, so never frozen
 						}
-						const auto text = ReadThroughGame(item.standing);
-						const auto model = text ? smp::Parse(*text) : smp::Model{};
-						if (!model.ok) {
+						const auto physics = LoadPhysics(item.standing);
+						if (!physics) {
 							continue;
 						}
+						const auto&           model = physics->model;
 						hdt::world::HugParams ovTmp;
 						const auto&           hp = HugFor(st, item, ovTmp);
 						auto res = hug::Select(model, hp, actor, pose, [&](const std::string& n) { return nodes.Find(n); }, &live);
@@ -914,7 +1164,8 @@ namespace settle::official
 							continue;
 						}
 						smp::Edit edit;
-						edit.seat = item.seat != nullptr;
+						edit.seat = !item.seats.empty();
+						edit.seatId = st.seatId;
 						edit.seatMargin = st.margin;
 						edit.seatPenetration = st.penetration;
 						edit.groundOff = st.hug.groundOff > 0.0f;
@@ -924,7 +1175,7 @@ namespace settle::official
 						edit.legPenetration = hp.legCollider;
 						if (edit.seat && st.hug.bodyMargin > 0.0f) {
 							edit.bodyMargin = st.hug.bodyMargin;
-							edit.bodyShapes = BodyShapes(model, actor->Get3D(false));
+							edit.bodyShapes = BodyShapes(model, item.shape ? item.shape->parent : nullptr, root3D);
 						}
 						for (const auto& b : item.legBones) {
 							if (!model.Declared(b) && std::ranges::find(edit.declareBones, b) == edit.declareBones.end()) {
@@ -932,7 +1183,7 @@ namespace settle::official
 							}
 						}
 						int        opened = 0, grounds = 0;
-						const auto copy = smp::Compose(*text, model, edit, &opened, &grounds);
+						const auto copy = smp::Compose(physics->text, model, edit, &opened, &grounds);
 						const auto target = copy.empty() ? std::string() : WriteGenerated(copy);
 						if (target.empty() || Lower(target) == Lower(item.current)) {
 							continue;
@@ -948,7 +1199,7 @@ namespace settle::official
 						item.current = target;
 						const auto id = st.id;
 						const auto itemKey = key;
-						++st.pending;
+						Sent(st);
 						const bool queued = Swap(actor, from, target, [this, id, itemKey, from, target](bool ok) {
 							Logger(id, from, target)(ok);
 							if (ok) {
@@ -957,8 +1208,11 @@ namespace settle::official
 								OnSwapFailed(id, itemKey, from, target);  // FSMP kept 'from': Settle must know that
 							}
 							Answered(id);
-						}, LatestOf(id, itemKey));
+						}, LatestOf(id, itemKey), item.copies);
 						if (!queued) {
+							if (g_off) {
+								return 0;
+							}
 							item.current = from;
 							--st.pending;
 						}
@@ -1020,39 +1274,68 @@ namespace settle::official
 					return;
 				}
 				st.applyQueued = true;
-				const auto id = st.id;
-				SKSE::GetTaskInterface()->AddTask([this, id]() {
-					auto it = actors.find(id);
-					if (it == actors.end()) {
-						return;
-					}
-					it->second.applyQueued = false;
-					if (auto* actor = RE::TESForm::LookupByID<RE::Actor>(id)) {
-						Apply(it->second, actor);
-					} else {
-						actors.erase(it);
-					}
-				});
+				if (st.id == 0x14) {
+					applyQueue.push_front(st.id);  // the player is the one being looked at
+				} else {
+					applyQueue.push_back(st.id);
+				}
 			}
 
-			// detach every seat clone of the actor (after FSMP has rebuilt without it)
-			void DropSeat(ActorState& st)
+			void Sent(ActorState& st)
+			{
+				++st.pending;
+				st.pendingSince = std::chrono::steady_clock::now();
+			}
+
+			static void Unfreeze(ActorState& st)
+			{
+				st.frozen = false;
+				st.freezeTried = false;
+			}
+
+			// FSMP is still running with these meshes until it has answered the next swap, so they stay where they are, but
+			// under another name: FSMP looks for "SettleSeat" by name and must find the new one.
+			void Leave(RE::FormID a_id, std::vector<Clone>& a_clones)
+			{
+				if (a_clones.empty()) {
+					return;
+				}
+				auto& l = leaving[a_id];
+				for (auto& c : a_clones) {
+					if (c.mesh) {
+						c.mesh->name = "SettleOld";
+					}
+					l.push_back(std::move(c));
+				}
+				a_clones.clear();
+			}
+			void LeaveClones(ActorState& st)
 			{
 				for (auto& [key, item] : st.items) {
-					if (item.parent) {
-						if (item.seat) {
-							item.parent->DetachChild(item.seat.get());
-						}
-						for (auto& l : item.legs) {
-							item.parent->DetachChild(l.get());
-						}
-					}
-					item.seat.reset();
-					item.legs.clear();
+					Leave(st.id, item.seats);
+					Leave(st.id, item.legs);
 					item.legNames.clear();
 					item.legBones.clear();
-					item.parent.reset();
 				}
+			}
+			void DetachLeft(RE::FormID a_id)
+			{
+				if (auto l = leaving.find(a_id); l != leaving.end()) {
+					Detach(l->second);
+					leaving.erase(l);
+				}
+			}
+
+			void Forget(RE::FormID a_id)
+			{
+				DetachLeft(a_id);
+				if (auto s = actors.find(a_id); s != actors.end()) {
+					for (auto& [key, item] : s->second.items) {
+						item.DropClones();
+					}
+					actors.erase(s);
+				}
+				returning.erase(a_id);
 			}
 
 		public:
@@ -1068,6 +1351,7 @@ namespace settle::official
 					return;  // a newer swap of this item superseded this one
 				}
 				auto& item = i->second;
+				Unfreeze(s->second);  // a failed freeze left the cloth as it was; let the next Apply through
 				// FSMP runs neither 'from' nor 'target' for this item. Earlier swaps all ran before this one (the script VM
 				// runs them in order), so the last file FSMP confirmed is the best guess; none = the NIF's own file.
 				const auto confirmed = RanFor(a_id, a_key);
@@ -1144,23 +1428,9 @@ namespace settle::official
 				};
 			}
 
-			static std::vector<RE::FormID> WornArmor(RE::Actor* a_actor)
-			{
-				std::vector<RE::FormID> out;
-				for (std::uint32_t bit = 0; bit < 32; ++bit) {
-					if (auto* armo = a_actor->GetWornArmor(static_cast<RE::BGSBipedObjectForm::BipedObjectSlot>(1u << bit))) {
-						if (std::ranges::find(out, armo->GetFormID()) == out.end()) {
-							out.push_back(armo->GetFormID());
-						}
-					}
-				}
-				std::ranges::sort(out);
-				return out;
-			}
-
-			// Riding poll (every 0.5 s): FSMP rebuilds an item from its NIF on re-equip, outfit change or 3D reload,
+			// While something is on, every 0.5 s: FSMP rebuilds an item from its NIF on re-equip, outfit change or 3D reload,
 			// which brings back its ground plane and drops Settle's copy. Re-applies once the outfit has been stable
-			// for a second, and after a failed swap (at most 3 times).
+			// for a second, and after a failed swap (at most 3 times). (2.0.1 did this for riders only.)
 			void Refresh(RE::FormID a_id)
 			{
 				auto s = actors.find(a_id);
@@ -1173,10 +1443,13 @@ namespace settle::official
 				if (!root3D) {
 					return;
 				}
-				bool changed = root3D != st.root3D || WornArmor(actor) != st.wornArmor;
+				bool changed = root3D != st.root3D || FormIDs(WornArmor(actor)) != st.wornArmor;
 				for (auto& [key, item] : st.items) {
-					if (!changed && !item.shapeName.empty() && item.shapeNode && root3D->GetObjectByName(item.shapeName) != item.shapeNode.get()) {
-						changed = true;
+					if (!changed && item.shape && !Contains(root3D, item.shape.get())) {
+						changed = true;  // FSMP built it anew
+					}
+					if (!changed && item.missing > 0 && item.missing < 5) {
+						changed = true;  // its 3D was not there yet the last time
 					}
 				}
 				const auto now = std::chrono::steady_clock::now();
@@ -1194,10 +1467,19 @@ namespace settle::official
 					++st.retries;
 					SKSE::log::info("    {:08X}: a physics swap failed: applying again ({} of 3)", a_id, st.retries);
 				} else {
+					st.changedSince = {};
 					return;
 				}
 				st.retry = false;
-				Apply(st, actor);
+				Unfreeze(st);
+				QueueApply(st);
+			}
+
+			// Hug on, nothing on its way to FSMP, and not frozen (nor tried) since the last change.
+			bool ReadyToFreeze(RE::FormID a_id) const
+			{
+				auto s = actors.find(a_id);
+				return s != actors.end() && s->second.hugOn && s->second.seatOn && !s->second.frozen && !s->second.freezeTried && !s->second.applyQueued && s->second.pending == 0;
 			}
 
 		private:
@@ -1236,7 +1518,7 @@ namespace settle::official
 						item.uncertain = true;
 					}
 					if (!st.seatOn && !st.hugOn && !ran.contains(st.id) && st.pending == 0 && !st.applyQueued) {
-						actors.erase(st.id);
+						Forget(st.id);
 					} else {
 						st.awaiting3D = true;
 					}
@@ -1244,11 +1526,13 @@ namespace settle::official
 				}
 				st.awaiting3D = false;
 				st.root3D = root3D;
-				st.wornArmor = WornArmor(actor);
+				const auto armor = WornArmor(actor);
+				st.wornArmor = FormIDs(armor);
 				st.changedSince = {};
 				if (st.frozen && st.seatOn && st.hugOn) {
-					return 0;  // locked where it settled; the stand-up (or a re-sit) unfreezes
+					return 0;  // locked where it settled; the stand-up, a re-sit or a new outfit unfreezes
 				}
+				st.freezeTried = false;
 				struct ApplyPerf
 				{
 					RE::FormID            id;
@@ -1267,16 +1551,21 @@ namespace settle::official
 				std::optional<hug::RefPose> pose;  // measured once, only if an item needs ties
 				std::optional<NodeIndex>    nodes;
 				std::uint32_t               totalTies = 0;
-				const auto                  worn = Timed(perf.paths, [&] { return WornPhysicsPaths(actor); });
+				const auto                  worn = Timed(perf.paths, [&] { return WornPhysicsPaths(actor, armor); });
 
-				for (const auto& nif : worn) {
+				for (const auto& [nif, copies] : worn) {
 					auto [it, isNew] = st.items.try_emplace(Lower(nif));
 					auto& item = it->second;
 					if (isNew) {
 						item.nif = nif;
 						item.standing = nif;
 						item.current = nif;
+						if (std::string_view(RE::BSFixedString(nif.c_str()).c_str()) != nif) {
+							// FSMP compares paths letter by letter; the game keeps the first spelling it ever saw of a string
+							SKSE::log::warn("    '{}': the game knows this path with other upper/lower case letters, FSMP may refuse the swap", nif);
+						}
 					}
+					item.copies = copies;
 					// Settle's state for this actor was reset (it stood up / dismounted while a save was loading, and the
 					// swap back was dropped with the old game's scripts) or a save was loaded since: FSMP may still run
 					// the last file it confirmed, so continue from that one. If FSMP rebuilt the item meanwhile, the
@@ -1287,19 +1576,12 @@ namespace settle::official
 					}
 					// FSMP rebuilt this item from its NIF since Settle last applied (re-equip, 3D reload): it runs the
 					// NIF's physics file again and the clones went with the old 3D
-					if (!item.shapeName.empty()) {
-						auto* node = root3D->GetObjectByName(item.shapeName);
-						if (item.shapeNode && node != item.shapeNode.get()) {
-							SKSE::log::info("    '{}': its 3D changed since the last change (FSMP may have rebuilt it from '{}')", item.standing, item.nif);
-							item.current = item.nif;
-							item.uncertain = true;
-							item.seat.reset();
-							item.legs.clear();
-							item.legNames.clear();
-							item.legBones.clear();
-							item.parent.reset();
-						}
-						item.shapeNode.reset(node);
+					if (item.shape && !Contains(root3D, item.shape.get())) {
+						SKSE::log::info("    '{}': its 3D changed since the last change (FSMP may have rebuilt it from '{}')", item.standing, item.nif);
+						item.current = item.nif;
+						item.uncertain = true;
+						item.DropClones();
+						item.shape.reset();
 					}
 					const bool wantHug = st.hugOn && !st.skip.contains(Lower(item.standing)) && !st.skip.contains(Lower(nif));
 					bool       wantSeat = st.seatOn;
@@ -1308,47 +1590,61 @@ namespace settle::official
 
 					++perf.items;
 					if (wantSeat || wantHug) {
-						const auto text = Timed(perf.read, [&] { return ReadThroughGame(item.standing); });
-						const auto model = Timed(perf.read, [&] { return text ? smp::Parse(*text) : smp::Model{}; });
-						if (!model.ok) {
+						const auto physics = Timed(perf.read, [&] { return LoadPhysics(item.standing); });
+						if (!physics) {
 							SKSE::log::info("    '{}': not readable as a physics file, left alone", item.standing);
 							continue;
 						}
-						if (item.shapeName.empty()) {
-							item.shapeName = FirstShapeName(*text);
-							item.shapeNode.reset(item.shapeName.empty() ? nullptr : root3D->GetObjectByName(item.shapeName));
-						}
-						if (wantSeat && !item.seat) {
-							Span       seatSpan{ perf.seat };
-							const auto shape = FirstShapeName(*text);
-							auto*      obj = shape.empty() ? nullptr : root3D->GetObjectByName(shape);
-							if (obj && obj->parent) {
-								item.seat = MakeSeat(st.npcRoot.get(), st.soup);
-								if (item.seat) {
-									item.parent.reset(obj->parent);
-									item.parent->AttachChild(item.seat.get(), true);
+						const auto& model = physics->model;
+						if (!item.shape || (wantSeat && item.seats.empty())) {
+							Span                     seatSpan{ perf.seat };
+							std::vector<RE::NiNode*> taken;
+							for (const auto& [otherKey, other] : st.items) {
+								if (&other != &item && other.shape && other.shape->parent) {
+									taken.push_back(other.shape->parent);
 								}
-							} else {
-								SKSE::log::info("    '{}': shape '{}' not found on the actor, no seat for it", item.standing, shape);
+							}
+							const auto places = FindItem(root3D, model, static_cast<std::size_t>(std::max(1, item.copies)), taken);
+							item.shape.reset(places.empty() ? nullptr : places.front());
+							item.missing = places.empty() ? item.missing + 1 : 0;
+							if (places.empty()) {
+								SKSE::log::info("    '{}': none of its shapes found on the actor, no seat for it", item.standing);
+							}
+							for (auto* shape : places) {
+								if (!wantSeat) {
+									break;
+								}
+								if (auto mesh = MakeSeat(st.npcRoot.get(), st.soup)) {
+									RE::NiPointer<RE::NiNode> parent(shape->parent);
+									parent->AttachChild(mesh.get(), true);
+									item.seats.push_back({ parent, mesh });
+								}
 							}
 						}
-						wantSeat = wantSeat && item.seat;
+						wantSeat = wantSeat && !item.seats.empty();
 
 						smp::Edit edit;
 						edit.seat = wantSeat;
+						edit.seatId = st.seatId;
 						edit.seatMargin = st.margin;
 						edit.seatPenetration = st.penetration;
 						if (wantSeat) {
 							edit.bodyMargin = st.hugOn ? st.hug.bodyMargin : g_bodyMargin;
 							if (edit.bodyMargin > 0.0f) {
-								edit.bodyShapes = Timed(perf.bodies, [&] { return BodyShapes(model, root3D); });
+								edit.bodyShapes = Timed(perf.bodies, [&] { return BodyShapes(model, item.shape ? item.shape->parent : nullptr, root3D); });
 							}
 						}
 						std::string hugReport;
 						if (wantHug) {
 							if (!pose) {
 								Span poseSpan{ perf.pose };
+								// measuring in the reference pose rewrites every node, the simulated cloth too: put back exactly
+								// what FSMP wrote for this frame (like Freeze)
+								const auto live = hug::LiveWorld(actor);
 								pose.emplace(actor);
+								for (const auto& [node, world] : live) {
+									node->world = world;
+								}
 								nodes.emplace(root3D);
 							}
 							hdt::world::HugParams ovTmp;
@@ -1361,10 +1657,9 @@ namespace settle::official
 							item.ties = static_cast<std::uint32_t>(edit.ties.size());
 							totalTies += item.ties;
 							// long skirt: leg collider tubes (meshes skinned to the thighs/calves, triangles in each bone's space)
-							if (wantSeat && res.longSkirt && !res.tubes.empty() && item.legs.empty() && item.parent) {
+							if (wantSeat && res.longSkirt && !res.tubes.empty() && item.legs.empty()) {
 								Span               tubeSpan{ perf.tubes };
 								static const char* kLegNames[4] = { "SettleLegL", "SettleShinL", "SettleLegR", "SettleShinR" };
-								int k = 0;
 								for (const auto& tube : res.tubes) {
 									const auto* ref = pose->Get(tube.node);
 									auto*       anchor = tube.node ? tube.node->AsNode() : nullptr;
@@ -1377,16 +1672,17 @@ namespace settle::official
 									for (const auto& q : tube.tris) {
 										soup.push_back(inv * q);
 									}
-									const char* name = kLegNames[std::min(k++, 3)];
-									if (tube.bone.find(" R ") != std::string::npos) {
-										name = tube.bone.find("Calf") != std::string::npos ? kLegNames[3] : kLegNames[2];
-									} else {
-										name = tube.bone.find("Calf") != std::string::npos ? kLegNames[1] : kLegNames[0];
+									const bool  right = tube.bone.find(" R ") != std::string::npos, calf = tube.bone.find("Calf") != std::string::npos;
+									const char* name = kLegNames[(right ? 2 : 0) + (calf ? 1 : 0)];
+									bool added = false;
+									for (const auto& seat : item.seats) {
+										if (auto mesh = MakeSeat(anchor, soup, name)) {
+											seat.parent->AttachChild(mesh.get(), true);
+											item.legs.push_back({ seat.parent, mesh });
+											added = true;
+										}
 									}
-									auto mesh = MakeSeat(anchor, soup, name);
-									if (mesh) {
-										item.parent->AttachChild(mesh.get(), true);
-										item.legs.push_back(mesh);
+									if (added) {
 										item.legNames.push_back(name);
 										item.legBones.push_back(tube.bone);
 									}
@@ -1409,7 +1705,7 @@ namespace settle::official
 						// Settle 1.1.4 (fork keepUnhugged): an item the hug skips keeps its current physics, unless it needs the seat
 						if (wantSeat || item.ties > 0 || edit.groundOff) {
 							int        opened = 0, grounds = 0, bodies = 0;
-							const auto copy = Timed(perf.compose, [&] { return smp::Compose(*text, model, edit, &opened, &grounds, &bodies); });
+							const auto copy = Timed(perf.compose, [&] { return smp::Compose(physics->text, model, edit, &opened, &grounds, &bodies); });
 							// riding: an item with no ties and no ground shape (a cape) keeps its own physics, no rebuild
 							const bool needed = wantSeat || item.ties > 0 || grounds > 0 || !edit.legShapes.empty();
 							target = copy.empty() || !needed ? item.standing : Timed(perf.write, [&] { return WriteGenerated(copy); });
@@ -1440,30 +1736,25 @@ namespace settle::official
 					if (Lower(target) != Lower(item.current)) {
 						const auto from = item.current;
 						item.current = target;
-						const bool dropSeat = !wantSeat && item.seat;
-						const bool dropLegs = !item.legs.empty() && (!wantSeat || !wantHug);
-						auto keepSeat = item.seat;
-						auto keepLegs = item.legs;
-						auto keepParent = item.parent;
-						if (dropLegs) {
-							item.legs.clear();
+						// FSMP needs these until it has built the new file: they are taken away when it answers
+						if (!wantSeat) {
+							Leave(st.id, item.seats);
+						}
+						if (!wantSeat || !wantHug) {
+							Leave(st.id, item.legs);
 							item.legNames.clear();
 							item.legBones.clear();
-						}
-						if (dropSeat) {
-							item.seat.reset();
-							item.parent.reset();
 						}
 						const auto id = st.id;
 						const auto key = it->first;
 						++perf.swaps;
 						Span       sendSpan{ perf.send };
-						++st.pending;
+						Sent(st);
 						// back to the outfit's own file while standing / dismounted: FSMP carries the cloth's current pose
 						// (tied to the seated thighs, pressed onto the seat) into the new system and skips its reset, so the
 						// cloth can stay caught on the outfit's body collision; reset the actor's physics once afterwards
 						const bool backHome = !st.seatOn && !st.hugOn && Lower(target) == Lower(item.nif) && Lower(from) != Lower(item.nif);
-						const bool queued = Swap(actor, from, target, [this, id, key, from, target, backHome, dropSeat, dropLegs, keepSeat, keepLegs, keepParent](bool ok) {
+						const bool queued = Swap(actor, from, target, [this, id, key, from, target, backHome](bool ok) {
 							if (ok) {
 								SetRan(id, key, target);
 								if (backHome) {
@@ -1473,46 +1764,36 @@ namespace settle::official
 								OnSwapFailed(id, key, from, target);
 							}
 							Answered(id);
-							if (dropSeat && keepSeat && keepParent) {
-								keepParent->DetachChild(keepSeat.get());
-							}
-							if (dropLegs && keepParent) {
-								for (auto& l : keepLegs) {
-									keepParent->DetachChild(l.get());
-								}
-							}
 							SKSE::log::info("--- {:08X}: '{}' -> '{}': {}", id, from, target, ok ? "ok" : "failed (outfit changed or actor unloaded)");
-						}, LatestOf(id, key));
+						}, LatestOf(id, key), item.copies);
 						if (!queued) {
-							SKSE::log::error("--- {:08X}: DynamicHDT.SwapPhysicsFile could not be called (DynamicHDT.pex missing?)", id);
+							if (g_off) {
+								return totalTies;
+							}
 							item.current = from;
 							--st.pending;
+							st.retry = st.retries < 3;
 						}
-					} else if (!wantSeat && (item.seat || !item.legs.empty())) {
-						if (item.parent) {
-							if (item.seat) {
-								item.parent->DetachChild(item.seat.get());
-							}
-							for (auto& l : item.legs) {
-								item.parent->DetachChild(l.get());
-							}
-						}
-						item.seat.reset();
-						item.legs.clear();
-						item.legNames.clear();
-						item.legBones.clear();
-						item.parent.reset();
+					} else if (!wantSeat) {
+						item.DropClones();
+					}
+					if (!wantSeat && !wantHug) {
+						item.missing = 0;
 					}
 				}
-				// items no longer worn: their 3D is gone, so Refresh must not compare their old shape node (it would see
-				// a "rebuild" every poll and re-apply forever)
+				// items no longer worn: their 3D is gone
 				for (auto& [key, item] : st.items) {
-					if (std::ranges::none_of(worn, [&](const std::string& w) { return Lower(w) == key; }) &&
-						(item.shapeName.empty() || !root3D->GetObjectByName(RE::BSFixedString(item.shapeName.c_str())))) {
-						item.shapeNode.reset();
+					if (std::ranges::none_of(worn, [&](const WornPhysics& w) { return Lower(w.path) == key; }) &&
+						(!item.shape || !Contains(root3D, item.shape.get()))) {
+						item.shape.reset();
+						item.missing = 0;
+						item.DropClones();
 						item.current = item.nif;  // unequipped: FSMP builds it from the NIF when it is worn again (confirmed)
 						SetRan(st.id, key, item.nif);
 					}
+				}
+				if (st.pending == 0) {
+					DetachLeft(st.id);
 				}
 				const auto id = st.id;
 				MaybeForget(id);  // may erase st
@@ -1530,13 +1811,13 @@ namespace settle::official
 				if (st.seatOn || st.hugOn || st.pending > 0 || st.applyQueued || st.awaiting3D || st.applyAt != std::chrono::steady_clock::time_point{}) {
 					return;
 				}
-				if (!std::ranges::all_of(st.items, [](auto& kv) { return Lower(kv.second.current) == Lower(kv.second.standing) && !kv.second.seat; })) {
+				if (!std::ranges::all_of(st.items, [](auto& kv) { return Lower(kv.second.current) == Lower(kv.second.standing) && kv.second.seats.empty(); })) {
 					return;
 				}
 				if (std::ranges::any_of(st.items, [](auto& kv) { return Lower(kv.second.standing) != Lower(kv.second.nif); })) {
 					return;  // seat-swap pairs keep their state
 				}
-				actors.erase(s);
+				Forget(a_id);
 			}
 
 			// a swap of this actor was answered (ok or not)
@@ -1549,6 +1830,9 @@ namespace settle::official
 				if (s->second.pending > 0) {
 					--s->second.pending;
 				}
+				if (s->second.pending == 0) {
+					DetachLeft(a_id);
+				}
 				MaybeForget(a_id);
 			}
 
@@ -1558,6 +1842,14 @@ namespace settle::official
 			{
 				const auto now = std::chrono::steady_clock::now();
 				for (auto& [id, st] : actors) {
+					if (st.pending > 0 && now - st.pendingSince > std::chrono::seconds(30) && !RE::UI::GetSingleton()->GameIsPaused()) {
+						SKSE::log::info("    {:08X}: {} physics swap(s) never answered", id, st.pending);
+						st.pending = 0;
+						DetachLeft(id);
+						if (!st.seatOn && !st.hugOn) {
+							QueueApply(st);
+						}
+					}
 					if (st.applyAt != std::chrono::steady_clock::time_point{} && now >= st.applyAt && st.pending == 0) {
 						st.applyAt = {};
 						QueueApply(st);
@@ -1575,7 +1867,7 @@ namespace settle::official
 					auto* actor = RE::TESForm::LookupByID<RE::Actor>(id);
 					if (!actor) {
 						ran.erase(id);
-						actors.erase(id);
+						Forget(id);
 						continue;
 					}
 					if (!actor->Get3D(false)) {
@@ -1590,6 +1882,7 @@ namespace settle::official
 					returning.erase(r);
 					auto& st = State(id);
 					st.awaiting3D = false;
+					Unfreeze(st);
 					SKSE::log::info("+++ {:08X}: back with an item FSMP last ran on a Settle copy: applying", id);
 					QueueApply(st);
 				}
@@ -1606,7 +1899,10 @@ namespace settle::official
 					return;
 				}
 				auto* vm = RE::BSScript::Internal::VirtualMachine::GetSingleton();
-				for (auto id : resets) {
+				// one per frame: FSMP rebuilds everything the actor wears
+				while (!resets.empty()) {
+					const auto id = *resets.begin();
+					resets.erase(resets.begin());
 					if (auto s = actors.find(id); s != actors.end() && (s->second.seatOn || s->second.hugOn)) {
 						continue;
 					}
@@ -1616,11 +1912,11 @@ namespace settle::official
 					}
 					auto* args = RE::MakeFunctionArguments(std::move(actor), true);
 					RE::BSTSmartPointer<RE::BSScript::IStackCallbackFunctor> none;
-					if (vm->DispatchStaticCall("DynamicHDT", "ResetPhysics", args, none)) {
+					if (Called(vm->DispatchStaticCall("DynamicHDT", "ResetPhysics", args, none), "ResetPhysics")) {
 						SKSE::log::info("--- {:08X}: physics reset after the outfit went back to its own file (clean start)", id);
 					}
+					return;
 				}
-				resets.clear();
 			}
 
 		public:
@@ -1628,7 +1924,30 @@ namespace settle::official
 			{
 				for (auto& [id, st] : actors) {
 					st.pending = 0;
+					DetachLeft(id);
 				}
+			}
+
+			// Settle has turned itself off: take its meshes away, forget everything.
+			void DropAll()
+			{
+				for (auto& [id, st] : actors) {
+					for (auto& [key, item] : st.items) {
+						item.DropClones();
+					}
+				}
+				for (auto& [id, clones] : leaving) {
+					Detach(clones);
+				}
+				actors.clear();
+				leaving.clear();
+				ran.clear();
+				returning.clear();
+				resets.clear();
+				freezeQueue.clear();
+				reportQueue.clear();
+				applyQueue.clear();
+				handles.clear();
 			}
 
 		private:
@@ -1638,6 +1957,8 @@ namespace settle::official
 			std::chrono::steady_clock::time_point             lastWatch{};
 			std::unordered_map<RE::FormID, std::chrono::steady_clock::time_point> returning;  // 3D back since
 			std::unordered_set<RE::FormID>                    resets;  // see ResetStood
+			std::deque<RE::FormID>                            applyQueue;  // actors to Apply, one per frame
+			std::unordered_map<RE::FormID, std::vector<Clone>> leaving;  // see Leave
 			std::vector<RE::FormID>                           freezeQueue;
 			std::vector<std::pair<RE::FormID, std::string>>   reportQueue;
 			std::unordered_map<std::string, hdt::world::HugParams> hugOverrides;  // by lower-case physics path
@@ -1651,42 +1972,33 @@ namespace settle::official
 	{
 		World* g_world = nullptr;
 
-		// The call FSMP hooks to send its FrameSync event (FSMP Hooks.h MainHooks::Unk_sub; 1.6.x: 36564 + 0x9DC). FSMP
-		// installs its hook at kPostPostLoad, Settle at kDataLoaded, so the original Settle calls here is FSMP's hook:
-		// after it returns, FSMP has written this frame's simulated bone transforms.
-		struct LateFrame
+		void DropEverything()
 		{
-			static void Thunk(void* a_this)
-			{
-				func(a_this);
-				if (g_world) {
-					g_world->OnLateFrame();
-				}
+			if (g_world) {
+				g_world->DropAll();
 			}
-			static inline REL::Relocation<decltype(Thunk)> func;
-		};
+		}
 	}
 
-	void InstallLateFrameHook()
+	void EveryFrame()
 	{
-		if (g_lateFrameHook) {
-			return;
+		if (g_world) {
+			g_world->OnLateFrame();
 		}
-		const std::size_t offAE = REL::Module::IsAtLeast(REL::Version(1, 7, 99, 0)) ? 0x9EE : 0x9DC;
-		REL::Relocation<std::uintptr_t> site{ REL::VariantID(35565, 36564, 0x05BAB10), REL::VariantOffset(0x56D, offAE, 0x611) };
-		if (*reinterpret_cast<const std::uint8_t*>(site.address()) != 0xE8) {
-			SKSE::log::warn("late-frame hook: unexpected code at the frame-sync call, freeze disabled");
-			return;
-		}
-		SKSE::AllocTrampoline(14);
-		LateFrame::func = SKSE::GetTrampoline().write_call<5>(site.address(), LateFrame::Thunk);
-		g_lateFrameHook = true;
-		SKSE::log::info("late-frame hook installed (freeze reads FSMP's settled cloth after its frame sync)");
 	}
+
+	bool Running() { return g_world && !g_off; }
+	bool TurnedOff() { return g_off; }
+
+	bool WearsCloth(RE::Actor* a_actor) { return !WornPhysicsPaths(a_actor, WornArmor(a_actor)).empty(); }
+
+	std::string TakeNotice() { return std::exchange(g_notice, {}); }
+
+	bool ReadyToFreeze(RE::FormID a_actor) { return g_world && !g_off && g_world->ReadyToFreeze(a_actor); }
 
 	void Refresh(RE::FormID a_actor)
 	{
-		if (g_world) {
+		if (g_world && !g_off) {
 			g_world->Refresh(a_actor);
 		}
 	}
@@ -1694,6 +2006,8 @@ namespace settle::official
 	void OnSaveLoaded()
 	{
 		++g_loadGen;
+		g_modelPhysics.clear();
+		g_physics.clear();
 		if (g_world) {
 			g_world->ResetPending();  // swaps queued before the load were dropped with the old game's scripts
 		}
@@ -1715,20 +2029,31 @@ namespace settle::official
 	{
 		if (!a_on) {
 			g_rideProbes.erase(a_actor);
-		} else if (g_world && g_lateFrameHook) {
+		} else if (g_world && mainq::Hooked()) {
 			g_rideProbes.try_emplace(a_actor);
 		}
 	}
 
 	void QueueSeatReport(RE::FormID a_actor, const char* a_label)
 	{
-		if (g_world && g_lateFrameHook) {
+		if (g_world && mainq::Hooked()) {
 			g_world->QueueReport(a_actor, a_label ? a_label : "");
 		}
 	}
 
 	hdt::world::IWorldCollision* Get()
 	{
+		// FSMP's script, the only way in. Looked up like the game does (loose or in an archive), and once more on disk.
+		{
+			RE::BSResourceNiBinaryStream script("Scripts\\DynamicHDT.pex");
+			std::error_code              ec;
+			if (!script.good() && !std::filesystem::exists("Data/Scripts/DynamicHDT.pex", ec)) {
+				g_off = true;
+				g_notice = "Settle is off: Scripts\\DynamicHDT.pex from Faster HDT-SMP is missing. Reinstall Faster HDT-SMP.";
+				SKSE::log::error("Scripts\\DynamicHDT.pex not found. It comes with Faster HDT-SMP; reinstall that mod with all its files.");
+				return nullptr;
+			}
+		}
 		static World world;
 		g_world = &world;
 		std::uint32_t cap = 0;

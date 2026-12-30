@@ -1,5 +1,7 @@
 #include "SmpXml.h"
 
+#include <charconv>
+
 namespace settle::smp
 {
 	namespace
@@ -142,11 +144,7 @@ namespace settle::smp
 
 		float ToFloat(const std::string& s, float a_default)
 		{
-			try {
-				return std::stof(Trim(s));
-			} catch (...) {
-				return a_default;
-			}
+			return ReadFloat(s).value_or(a_default);
 		}
 
 		std::string Esc(const std::string& s)
@@ -179,6 +177,34 @@ namespace settle::smp
 		}
 	}
 
+	std::optional<float> ReadFloat(std::string_view a_text)
+	{
+		std::string s = Trim(std::string(a_text));
+		if (const auto comma = s.find(','); comma != std::string::npos) {
+			s[comma] = '.';
+		}
+		const char* b = s.data();
+		const char* e = b + s.size();
+		if (b != e && *b == '+') {
+			++b;
+		}
+		float v = 0.0f;
+		const auto [ptr, ec] = std::from_chars(b, e, v);
+		if (ec != std::errc() || ptr != e || !std::isfinite(v)) {
+			return std::nullopt;
+		}
+		return v;
+	}
+
+	bool Shape::Ground() const
+	{
+		auto lower = [](std::string s) {
+			std::ranges::transform(s, s.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+			return s;
+		};
+		return std::ranges::any_of(tags, [&](const std::string& t) { return lower(t) == "ground"; }) || lower(name).find("virtualground") != std::string::npos;
+	}
+
 	Model Parse(const std::string& x)
 	{
 		Model m;
@@ -197,8 +223,15 @@ namespace settle::smp
 		} boneDefault, bone;
 		float*      massTarget = nullptr;
 		std::string massText;
-		bool        inTag = false;
-		std::string tagText;
+		enum class Reading
+		{
+			kNothing,
+			kTag,
+			kWhitelist,
+			kMargin
+		} reading = Reading::kNothing;  // the text of one of a shape's own elements
+		std::string shapeText;
+		std::size_t textBegin = 0;
 		int         shapeIdx = -1;
 
 		std::size_t pos = 0;
@@ -208,8 +241,8 @@ namespace settle::smp
 				if (massTarget) {
 					massText += t.text;
 				}
-				if (inTag) {
-					tagText += t.text;
+				if (reading != Reading::kNothing) {
+					shapeText += t.text;
 				}
 				continue;
 			}
@@ -259,11 +292,17 @@ namespace settle::smp
 						m.shapes.push_back(std::move(s));
 						shapeIdx = static_cast<int>(m.shapes.size()) - 1;
 					}
-				} else if (depth == 2 && shapeIdx >= 0 && t.name == "tag" && !t.selfClose) {
-					inTag = true;
-					tagText.clear();
-				} else if (depth == 2 && shapeIdx >= 0 && t.name == "can-collide-with-tag") {
-					m.shapes[shapeIdx].whitelist = true;
+				} else if (t.name == "pattern" || t.name == "pattern-default") {
+					m.patterns = true;
+				} else if (depth == 2 && shapeIdx >= 0) {
+					if (t.name == "can-collide-with-tag") {
+						m.shapes[shapeIdx].whitelist = true;
+					}
+					if (!t.selfClose) {
+						reading = t.name == "tag" ? Reading::kTag : t.name == "can-collide-with-tag" ? Reading::kWhitelist : t.name == "margin" ? Reading::kMargin : Reading::kNothing;
+						shapeText.clear();
+						textBegin = t.end;
+					}
 				}
 				if (!t.selfClose) {
 					path.push_back(t.name);
@@ -277,11 +316,23 @@ namespace settle::smp
 			if (t.name == "mass" && massTarget) {
 				*massTarget = ToFloat(massText, *massTarget);
 				massTarget = nullptr;
-			} else if (t.name == "tag" && inTag) {
+			} else if (reading != Reading::kNothing && path.size() == 2) {
 				if (shapeIdx >= 0) {
-					m.shapes[shapeIdx].tags.push_back(Trim(tagText));
+					auto&      s = m.shapes[shapeIdx];
+					const auto text = Trim(shapeText);
+					if (reading == Reading::kTag) {
+						s.tags.push_back(text);
+					} else if (reading == Reading::kWhitelist) {
+						s.seatTag |= text == kSeatTag;
+						s.legTag |= text == kLegTag;
+					} else if (const auto v = ReadFloat(text)) {
+						s.hasMargin = true;
+						s.margin = *v;
+						s.marginBegin = textBegin;
+						s.marginEnd = t.begin;
+					}
 				}
-				inTag = false;
+				reading = Reading::kNothing;
 			} else if (t.name == "bone-default" && boneDefault.active && path.size() == 1) {
 				templates[boneDefault.name] = boneDefault.mass;
 				boneDefault.active = false;
@@ -317,45 +368,25 @@ namespace settle::smp
 		int                 whitelists = 0, grounds = 0, bodies = 0;
 
 		for (const auto& s : m.shapes) {
-			auto lname = s.name;
-			std::ranges::transform(lname, lname.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-			const bool ground = std::ranges::any_of(s.tags, [](const std::string& t) {
-				return t.size() == 6 && std::equal(t.begin(), t.end(), "ground", [](char a, char b) { return std::tolower(static_cast<unsigned char>(a)) == b; });
-			}) || lname.find("virtualground") != std::string::npos;
-			if (e.groundOff && ground) {
-				changes.push_back({ s.begin, s.end - s.begin, std::format("<!-- Settle: '{}' (ground) left out while riding -->", Esc(s.name)) });
+			if (e.groundOff && s.Ground()) {
+				changes.push_back({ s.begin, s.end - s.begin, std::string("<!-- Settle: ground shape left out while riding -->") });
 				++grounds;
 				continue;
 			}
 			// body collider: its <margin> (the contact distance cloth keeps from it) raised to e.bodyMargin; an absent
 			// <margin> (the file's default applies, which may be larger) is left alone
 			if (e.bodyMargin > 0.0f && s.end > s.closeBegin && std::ranges::find(e.bodyShapes, s.name) != e.bodyShapes.end()) {
-				const auto        body = std::string_view(a_xml).substr(s.begin, s.closeBegin - s.begin);
-				constexpr std::string_view tag = "<margin>";
-				if (const auto at = body.find(tag); at != std::string_view::npos) {
-					const auto vb = at + tag.size();
-					const auto ve = body.find('<', vb);
-					float      v = -1.0f;
-					if (ve != std::string_view::npos) {
-						try {
-							v = std::stof(std::string(body.substr(vb, ve - vb)));
-						} catch (...) {
-							v = -1.0f;
-						}
-					}
-					if (v >= 0.0f && v < e.bodyMargin) {
-						changes.push_back({ s.begin + vb, ve - vb, std::format("{:.2f}", e.bodyMargin) });
-						++bodies;
-					}
+				if (s.hasMargin && s.margin >= 0.0f && s.margin < e.bodyMargin) {
+					changes.push_back({ s.marginBegin, s.marginEnd - s.marginBegin, std::format("{:.2f}", e.bodyMargin) });
+					++bodies;
 				}
 			}
 			if ((e.seat || !e.legShapes.empty()) && s.whitelist && s.end > s.closeBegin) {
-				const auto body = std::string_view(a_xml).substr(s.begin, s.closeBegin - s.begin);
 				std::string add;
-				if (e.seat && body.find(kSeatTag) == std::string_view::npos) {
+				if (e.seat && !s.seatTag) {
 					add += std::format("<can-collide-with-tag>{}</can-collide-with-tag>", kSeatTag);
 				}
-				if (!e.legShapes.empty() && body.find(kLegTag) == std::string_view::npos) {
+				if (!e.legShapes.empty() && !s.legTag) {
 					add += std::format("<can-collide-with-tag>{}</can-collide-with-tag>", kLegTag);
 				}
 				if (!add.empty()) {
@@ -376,7 +407,7 @@ namespace settle::smp
 		std::string tail;
 		if (e.seat) {
 			tail += std::format(
-				"\r\n\t<!-- Settle: seat collision (the SettleSeat mesh is added by Settle at runtime) -->\r\n"
+				"\r\n\t<!-- Settle: seat collision (the SettleSeat mesh is added by Settle at runtime; seat {:016X}) -->\r\n"
 				"\t<per-triangle-shape name=\"{}\">\r\n"
 				"\t\t<margin>{:.2f}</margin>\r\n"
 				"\t\t<penetration>{:.2f}</penetration>\r\n"
@@ -384,7 +415,7 @@ namespace settle::smp
 				"\t\t<tag>{}</tag>\r\n"
 				"\t\t<no-collide-with-tag>{}</no-collide-with-tag>\r\n"
 				"\t</per-triangle-shape>\r\n",
-				kSeatShape, e.seatMargin, e.seatPenetration, kSeatTag, kSeatTag);
+				e.seatId, kSeatShape, e.seatMargin, e.seatPenetration, kSeatTag, kSeatTag);
 		}
 		for (const auto& leg : e.legShapes) {
 			tail += std::format(

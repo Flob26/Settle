@@ -18,8 +18,21 @@ namespace settle::official
 	// The backend, or nullptr if it cannot work (template mesh missing). Main thread, after kDataLoaded.
 	hdt::world::IWorldCollision* Get();
 
-	// Hooks the frame-sync call FSMP hooks (after FSMP's own hook) so the freeze can read the simulated cloth.
-	void InstallLateFrameHook();
+	// Once per frame on the main thread, right after FSMP's frame sync (see MainQueue.h).
+	void EveryFrame();
+
+	// Settle drives the official FSMP (false with the 1.x DLL, or when turned off).
+	bool Running();
+	// The actor wears something with SMP physics (cheap: one pass over the worn items, NIFs are remembered).
+	bool WearsCloth(RE::Actor* a_actor);
+
+	// Settle turned itself off for this session (FSMP's DynamicHDT script missing or too old).
+	bool TurnedOff();
+	// A message for the player, once ("" = none).
+	std::string TakeNotice();
+
+	// The actor's hug has reached FSMP and the cloth has not been frozen since the last change.
+	bool ReadyToFreeze(RE::FormID a_actor);
 
 	// Re-applies the actor's physics copies if FSMP rebuilt its outfit (re-equip, 3D reload) or a swap failed.
 	// Main thread; cheap when nothing changed. No-op when Settle runs on the fork.

@@ -25,5 +25,5 @@ if "%SETTLE_MODS%"=="" (echo Test copy skipped: SETTLE_MODS not set. Settle.dll 
 set "OUT=%SETTLE_MODS%\Settle - Seat Collision for SMP Cloth\SKSE\Plugins"
 if not exist "%OUT%" mkdir "%OUT%"
 copy /y "build\Release\Settle.dll" "%OUT%\" || exit /b 1
-if exist "build\Release\Settle.pdb" copy /y "build\Release\Settle.pdb" "%OUT%\"
+rem Settle.pdb stays in build\Release: keep a copy with every released version (it makes crash logs readable)
 exit /b 0

@@ -1,21 +1,24 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Settle - Copyright (C) 2026 Robert. This program comes with ABSOLUTELY NO WARRANTY; see LICENSE.
-// Settle - Seat Collision for SMP Cloth (SKSE plugin). Needs the Settle build of Faster HDT-SMP
-// (hdtsmp64.dll with the world-collision interface, WorldCollisionAPI.h).
-// - Seat collision: on TESFurnitureEvent enter (main thread via the SKSE task queue) the furniture's Havok
-//   collision triangles are extracted in world space and registered with FSMP as a collider for that actor's
-//   SMP bodies; removed again on exit.
+// Settle - Seat Collision for SMP Cloth (SKSE plugin). Runs on the official Faster HDT-SMP (OfficialWorld.h); the
+// modified hdtsmp64.dll of Settle 1.x is still recognised.
+// - Everything happens on the main thread, once per frame (MainQueue.h).
+// - Seat collision: when an actor sits down, the furniture's Havok collision triangles are read in world space, the
+//   seat is found among them (SeatMesh.h) and handed over as a collider for that actor's SMP cloth; removed on exit.
 // - Seated hug: short skirts get their lower cloth bones tied to the thighs/shins while seated (and locked after
 //   fHugFreezeDelay); long skirts (fHugLongSkirt) keep plain physics + seat collision.
 // - Per-outfit hug overrides: Data\SKSE\Plugins\Settle\HugOverrides\*.ini ([physics xml path] + fHug* keys,
 //   or bIgnore = 1: that item is never tied to the legs, sitting or riding; it still rests on seats).
-// - Actors already seated when a save loads are picked up ~3 s after the load.
-// - Riding: riders get the hug too (thighs only, [Riding] fRide* keys); found by a 0.5 s poll.
+// - Actors already seated (a save loads, a cell loads, the player comes near) are found by a 0.5 s poll.
+// - Riding: riders get the hug too (thighs only, [Riding] fRide* keys); found by the same poll.
 // - Seat swap: Data\SKSE\Plugins\Settle\SeatSwap\*.ini ("standing physics XML = seated physics XML").
-// Settings: Data\SKSE\Plugins\Settle.ini, re-read on every sit. Log: Documents\My Games\Skyrim Special Edition\SKSE\Settle.log
+// Settings: Data\SKSE\Plugins\Settle.ini, read again when someone sits. Log: Documents\My Games\Skyrim Special Edition\SKSE\Settle.log
 
 #include "WorldCollisionAPI.h"
 #include "OfficialWorld.h"
+#include "MainQueue.h"
+#include "SeatMesh.h"
+#include "SmpXml.h"
 
 namespace
 {
@@ -400,7 +403,7 @@ namespace
 		bool  seatSwap = true;         // use the SeatSwap pairs (needs the fork's interface v2)
 		bool  autoHug = true;          // generic seated hug (needs interface v3)
 		hdt::world::HugParams hug = DefaultHug();  // release defaults (Settle.ini overrides any of them)
-		float freezeDelay = 2.5f;
+		float freezeDelay = 2.5f;      // seconds after the hug turned on before the cloth is locked (0 = never)
 		float seatedMaxThighDrop = 45.0f;  // 1.1.2: hug kept only if thighs point at most this far below level; -1 = no check
 		bool  ridingHug = true;        // hug while riding a horse
 		bool  horseCollider = false;    // riding: a collider over the horse's back and flanks that follows its spine (needs interface v6)
@@ -412,7 +415,7 @@ namespace
 		float horseArc = 110.0f;       // degrees from the top down each flank
 		float horsePenetration = 8.0f; // cloth this far inside the horse is pushed back out
 		hdt::world::HugParams ride = DefaultRideHug();  // [Riding] fRide* keys
-		float seatAbove = 3.0f;        // up-facing mode: drop surfaces whose lowest point is more than this above the seat (armrests); < 0 = keep all      // seconds after the actor is fully seated before the hug is locked (0 = never)
+		float seatAbove = 3.0f;        // up-facing mode: drop surfaces whose lowest point is more than this above the seat (armrests); < 0 = keep all
 	};
 
 	std::string Trim(std::string s)
@@ -458,7 +461,7 @@ namespace
 		return true;
 	}
 
-	Settings LoadSettings()
+	Settings ReadSettings()
 	{
 		Settings s;
 		std::ifstream f("Data/SKSE/Plugins/Settle.ini");
@@ -480,8 +483,8 @@ namespace
 			if (key.empty() || val.empty()) {
 				continue;
 			}
-			try {
-				const float v = std::stof(val);
+			if (const auto number = settle::smp::ReadFloat(val)) {
+				const float v = *number;
 				if (key == "benabled") s.enabled = v != 0.0f;
 				else if (key == "bplayeronly") s.playerOnly = v != 0.0f;
 				else if (key == "fmaxdistance") s.maxDistance = v;
@@ -508,12 +511,36 @@ namespace
 				else if (key.rfind("fride", 0) == 0) ApplyHugKey(s.ride, "fhug" + key.substr(5), v);
 				else if (key == "bridedebug") ApplyHugKey(s.ride, "bhugdebug", v);
 				else ApplyHugKey(s.hug, key, v);
-			} catch (...) {
 			}
 		}
 		return s;
 	}
 
+
+	// A file read at most every 2 s: a room of people sitting down reads it once, an edit counts from the next sit on.
+	template <class T>
+	struct Recent
+	{
+		std::optional<T>                      value;
+		std::chrono::steady_clock::time_point at{};
+
+		template <class F>
+		const T& Get(F&& a_read)
+		{
+			const auto now = std::chrono::steady_clock::now();
+			if (!value || now - at > std::chrono::seconds(2)) {
+				value = a_read();
+				at = now;
+			}
+			return *value;
+		}
+	};
+
+	Settings LoadSettings()
+	{
+		static Recent<Settings> recent;
+		return recent.Get(ReadSettings);
+	}
 
 	struct SwapPair
 	{
@@ -522,7 +549,7 @@ namespace
 
 	// Data\SKSE\Plugins\Settle\SeatSwap\*.ini: "standing XML path = seated XML path" per line.
 	// Paths must match the physics path exactly as the outfit's NIF writes it (e.g. meshes\...\x.xml).
-	std::vector<SwapPair> LoadSwapPairs()
+	std::vector<SwapPair> ReadSwapPairs()
 	{
 		std::vector<SwapPair> pairs;
 		std::error_code ec;
@@ -561,6 +588,12 @@ namespace
 			SKSE::log::warn("SeatSwap folder could not be read completely: {}", ex.what());
 		}
 		return pairs;
+	}
+
+	std::vector<SwapPair> LoadSwapPairs()
+	{
+		static Recent<std::vector<SwapPair>> recent;
+		return recent.Get(ReadSwapPairs);
 	}
 
 	// Data\SKSE\Plugins\Settle\HugOverrides\*.ini:
@@ -609,12 +642,11 @@ namespace
 				}
 				std::string key = Trim(line.substr(0, eq)), val = Trim(line.substr(eq + 1));
 				std::transform(key.begin(), key.end(), key.begin(), [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
-				try {
+				if (const auto v = settle::smp::ReadFloat(val)) {
 					if (key == "bignore")
-						out[cur].ignore = std::stof(val) != 0.0f;
+						out[cur].ignore = *v != 0.0f;
 					else
-						ApplyHugKey(out[cur].params, key, std::stof(val));
-				} catch (...) {
+						ApplyHugKey(out[cur].params, key, *v);
 				}
 			}
 		}
@@ -633,13 +665,29 @@ namespace
 		hdt::world::Handle handle = 0;
 		RE::FormID         furniture = 0;
 		RE::ActorHandle    actor;
+		RE::ObjectRefHandle furnitureRef;
+		bool               noCloth = false;  // wears nothing with SMP physics (checked again while seated)
 		std::vector<SwapPair> swapped;  // seat swaps applied on sit, reverted on stand
-		bool               hug = false;  // generic hug turned on for this actor
-		bool               hugPending = false;  // 1.1.2: hug wanted, waiting for a seated pose
-		std::uint32_t      serial = 0;   // identifies this sit (for the delayed freeze)
+		// the seated hug: waiting for a seated pose -> on (locked once it has settled); or not a seated pose -> never
+		enum class Hug
+		{
+			kOff,
+			kWaiting,
+			kOn
+		} hug = Hug::kOff;
+		float              maxDrop = 45.0f;      // fSeatedMaxThighDrop at the sit
+		float              freezeDelay = 0.0f;   // fHugFreezeDelay at the sit
+		double             nextCheck = 0.0;      // game clock (see GameClock)
+		double             firstSample = -1.0;   // when the pose was first measured
+		float              lo = 1000.0f, hi = -1000.0f;  // thigh angles measured since
+		double             settled = 0.0;        // seconds the hug has been on in FSMP without a freeze
+		int                freezes = 0;          // freezes asked for in this sit
+		int                reports = 0;          // debug seat reports sent
+		double             hugAt = 0.0;
 		int                notSitting = 0;  // consecutive 0.5 s polls that found the actor not sitting (PollSweep)
 	};
-	std::uint32_t g_sitSerial = 0;
+	// Seconds of running game: stands still while a menu pauses it, because the cloth does not move then either.
+	double g_clock = 0.0;
 	std::unordered_map<RE::FormID, Active> g_active;  // by actor FormID; main thread only
 
 	void RemoveFor(RE::FormID a_actor, const char* a_why)
@@ -652,7 +700,7 @@ namespace
 			const bool ok = g_world && g_world->removeCollider(it->second.handle);
 			SKSE::log::info("--- {:08X}: seat collider {} removed ({}{})", a_actor, it->second.handle, a_why, ok ? "" : ", was already gone");
 		}
-		if (it->second.hug && g_world && g_world->version() >= 3) {
+		if (it->second.hug == Active::Hug::kOn && g_world && g_world->version() >= 3) {
 			g_world->setSeatedHug(a_actor, nullptr, nullptr, 0);
 			SKSE::log::info("--- {:08X}: seated hug off ({})", a_actor, a_why);
 		}
@@ -662,8 +710,6 @@ namespace
 		}
 		g_active.erase(it);
 	}
-
-	void RemoveFor(RE::FormID a_actor, const char* a_why);
 
 	void RemoveAll(const char* a_why)
 	{
@@ -677,31 +723,11 @@ namespace
 		if (g_world) {
 			g_world->removeAll();
 		}
-		if (!g_active.empty()) {
-			SKSE::log::info("--- all {} seat colliders removed ({})", g_active.size(), a_why);
-		}
-		g_active.clear();
 	}
 
 	void HugLog(const char* a_line)
 	{
 		SKSE::log::info("    {}", a_line);
-	}
-
-	// Safety net: drop colliders whose actor is gone or no longer sitting (missed exit events, unloads).
-	void Sweep()
-	{
-		std::vector<RE::FormID> stale;
-		for (auto& [id, a] : g_active) {
-			auto actor = a.actor.get();
-			const auto state = actor ? actor->AsActorState()->GetSitSleepState() : RE::SIT_SLEEP_STATE::kNormal;
-			if (!actor || !actor->Get3D() || state == RE::SIT_SLEEP_STATE::kNormal) {
-				stale.push_back(id);
-			}
-		}
-		for (auto id : stale) {
-			RemoveFor(id, "sweep: actor gone or not sitting");
-		}
 	}
 
 	// Every 0.5 s: the furniture exit event does not always come (an NPC that gives up a sit, AI moving actors during a
@@ -729,111 +755,25 @@ namespace
 		}
 	}
 
-	// world-space triangle soup -> welded vertex/index buffers
-	struct Mesh
+	// The seat surface among the furniture's collision (SeatMesh.h). a_root: the sitting actor's NPC Root.
+	settle::seat::Mesh BuildMesh(const std::vector<BodyTris>& a_bodies, const Settings& s, const RE::NiAVObject* a_root)
 	{
-		std::vector<float>         pos;
-		std::vector<std::uint32_t> idx;
-		std::uint32_t              dropped = 0;
-		std::uint32_t              aboveSeat = 0;   // up-facing triangles dropped because they lie above the seat (armrests, backrest tops)
-		float                      seatTop = 0.0f;  // world z of the detected seat surface (0 = not detected)
-	};
-
-	Mesh BuildMesh(const std::vector<BodyTris>& a_bodies, const Settings& s)
-	{
-		Mesh m;
-		std::unordered_map<std::uint64_t, std::uint32_t> weld;
-		auto vert = [&](const V3& p) -> std::uint32_t {
-			const auto q = [](float f) { return static_cast<std::uint64_t>(static_cast<std::int64_t>(std::lround(f * 20.0f)) & 0x1FFFFF); };
-			const std::uint64_t key = q(p.x) | (q(p.y) << 21) | (q(p.z) << 42);
-			auto [it, fresh] = weld.try_emplace(key, static_cast<std::uint32_t>(m.pos.size() / 3));
-			if (fresh) {
-				m.pos.insert(m.pos.end(), { p.x, p.y, p.z });
-			}
-			return it->second;
-		};
-		// candidate triangles (world space, wound up when up-facing only)
-		struct Tri
-		{
-			V3    A, B, C;
-			bool  up;    // the original winding faced up (a real top surface)
-			float area, zMin, zMax, zMid;
-		};
-		std::vector<Tri> tris;
+		std::vector<settle::seat::Triangle> tris;
+		auto p3 = [](const V3& v) { return settle::seat::P3{ v.x, v.y, v.z }; };
 		for (const auto& b : a_bodies) {
 			for (const auto& t : b.tris) {
-				V3 A = World(b, t.a), B = World(b, t.b), C = World(b, t.c);
-				const V3 e1 = B - A, e2 = C - A;
-				V3 n{ e1.y * e2.z - e1.z * e2.y, e1.z * e2.x - e1.x * e2.z, e1.x * e2.y - e1.y * e2.x };
-				const float len = std::sqrt(n.x * n.x + n.y * n.y + n.z * n.z);
-				if (len < 1e-4f) {
-					++m.dropped;
-					continue;
-				}
-				bool up = n.z > 0;
-				if (s.upFacingOnly) {
-					// orientation-independent: keep near-horizontal triangles, wound so the normal points up
-					if (std::fabs(n.z) / len < s.upFacingMinZ) {
-						++m.dropped;
-						continue;
-					}
-					if (n.z < 0) {
-						std::swap(B, C);
-					}
-				}
-				const float zMin = std::min({ A.z, B.z, C.z }), zMax = std::max({ A.z, B.z, C.z });
-				tris.push_back({ A, B, C, up, 0.5f * len, zMin, zMax, (A.z + B.z + C.z) / 3.0f });
+				tris.push_back({ p3(World(b, t.a)), p3(World(b, t.b)), p3(World(b, t.c)) });
 			}
 		}
-
-		// Seat detection (up-facing mode): the seat is the largest horizontal level among the real top surfaces.
-		// Surfaces entirely above it (armrests, backrest tops) would push the cloth beside the thighs up over them,
-		// so they are dropped. Lower surfaces (stretchers, floor plates) are kept: cloth never reaches them from above.
-		if (s.upFacingOnly && s.seatAbove >= 0.0f) {
-			std::vector<const Tri*> ups;
-			for (const auto& t : tris) {
-				if (t.up) {
-					ups.push_back(&t);
-				}
-			}
-			std::sort(ups.begin(), ups.end(), [](const Tri* x, const Tri* y) { return x->zMid < y->zMid; });
-			float bestArea = 0.0f, curArea = 0.0f, curTop = -1e30f, prevZ = -1e30f;
-			for (const auto* t : ups) {
-				if (t->zMid - prevZ > 3.0f) {  // a new level starts
-					curArea = 0.0f;
-					curTop = -1e30f;
-				}
-				prevZ = t->zMid;
-				curArea += t->area;
-				curTop = std::max(curTop, t->zMax);
-				if (curArea > bestArea) {
-					bestArea = curArea;
-					m.seatTop = curTop;
-				}
-			}
-			if (bestArea > 0.0f) {
-				std::erase_if(tris, [&](const Tri& t) {
-					const bool above = t.zMin > m.seatTop + s.seatAbove;
-					if (above) {
-						++m.aboveSeat;
-					}
-					return above;
-				});
-			}
+		settle::seat::Options o;
+		o.upFacingOnly = s.upFacingOnly;
+		o.upFacingMinZ = s.upFacingMinZ;
+		o.seatAbove = s.seatAbove;
+		if (a_root) {
+			o.hasRoot = true;
+			o.root = { a_root->world.translate.x, a_root->world.translate.y, a_root->world.translate.z };
 		}
-
-		for (const auto& t : tris) {
-			{
-				const V3 &A = t.A, &B = t.B, &C = t.C;
-				const auto ia = vert(A), ib = vert(B), ic = vert(C);
-				if (ia == ib || ib == ic || ia == ic) {
-					++m.dropped;
-					continue;
-				}
-				m.idx.insert(m.idx.end(), { ia, ib, ic });
-			}
-		}
-		return m;
+		return settle::seat::Build(tris, o);
 	}
 
 	// Settle 1.1.2: crafting stations (forge, smelter, anvil, workbench, tanning rack, alchemy, enchanting) are
@@ -875,7 +815,7 @@ namespace
 	}
 
 	// turn the generic hug on for every item not already swapped to a hand-made seated XML (main thread)
-	std::uint32_t TurnHugOn(RE::FormID id, const char* a_name, const std::vector<SwapPair>& swapped)
+	void TurnHugOn(RE::FormID id, const char* a_name, const std::vector<SwapPair>& swapped)
 	{
 		const auto s = LoadSettings();
 		std::vector<const char*> skip;
@@ -901,24 +841,22 @@ namespace
 					path, ov.pullFraction, ov.pull, ov.centerBand, ov.kneeT, ov.shinMax, ov.pullMode, ov.shinSurface, ov.frontArc, ov.centerBlend);
 			}
 		}
-		const auto n = g_world->setSeatedHug(id, &params, skip.data(), static_cast<std::uint32_t>(skip.size()));
-		SKSE::log::info("+++ {} ({:08X}): seated hug on, {} constraints (tMin {:.2f}, tMax {:.2f}, maxDist {:.1f}, lin {:.1f}/{:.0f}, ang {:.2f}/{:.0f}, damping {:.2f}, backLift {:.1f}, pull {:.1f}, surface {:.1f}, shinMax {:.2f}, shinSurface {:.1f}, pullFraction {:.2f}, kneeT {:.2f}, centerBand {:.1f})",
-			a_name, id, n, params.tMin, params.tMax, params.maxDist, params.linearLimit, params.linearStiffness,
+		g_world->setSeatedHug(id, &params, skip.data(), static_cast<std::uint32_t>(skip.size()));
+		SKSE::log::info("+++ {} ({:08X}): seated hug on (tMin {:.2f}, tMax {:.2f}, maxDist {:.1f}, lin {:.1f}/{:.0f}, ang {:.2f}/{:.0f}, damping {:.2f}, backLift {:.1f}, pull {:.1f}, surface {:.1f}, shinMax {:.2f}, shinSurface {:.1f}, pullFraction {:.2f}, kneeT {:.2f}, centerBand {:.1f})",
+			a_name, id, params.tMin, params.tMax, params.maxDist, params.linearLimit, params.linearStiffness,
 			params.angularLimit, params.angularStiffness, params.damping, params.backLift, params.pull, params.surface,
 			params.shinMax, params.shinSurface, params.pullFraction, params.kneeT, params.centerBand);
-		return n;
 	}
 
 	void OnSit(RE::Actor* a_actor, RE::TESObjectREFR* a_furn)
 	{
-		Sweep();
 		const auto s = LoadSettings();
 		const auto id = a_actor->GetFormID();
 		if (a_actor->IsOnMount()) {
 			return;  // riders are handled by the riding poll, never as seated on furniture
 		}
 		RemoveFor(id, "re-sit");
-		if (!s.enabled || !g_world) {
+		if (!s.enabled || !g_world || settle::official::TurnedOff()) {
 			return;
 		}
 		auto* player = RE::PlayerCharacter::GetSingleton();
@@ -953,104 +891,25 @@ namespace
 		// marker as "sit" (guard posts, leaning, mining, kneeling), so Settle waits until the actor has settled and
 		// only ties the cloth once it actually sees a seated pose (thighs near level); standing actors never get it.
 		const bool wantHug = s.autoHug && !workStation && g_world->version() >= 3;
-		const std::uint32_t serial = ++g_sitSerial;
+		// Everyone handled is remembered, also without a collider or a hug: the poll must not take them for new.
 		auto remember = [&](hdt::world::Handle h) {
-			if (h || !swapped.empty() || wantHug) {
-				g_active[id] = { h, a_furn->GetFormID(), a_actor->GetHandle(), std::move(swapped), false, wantHug, serial };
-			}
+			Active a;
+			a.handle = h;
+			a.furniture = a_furn->GetFormID();
+			a.actor = a_actor->GetHandle();
+			a.furnitureRef = a_furn->GetHandle();
+			a.swapped = std::move(swapped);
+			a.hug = wantHug ? Active::Hug::kWaiting : Active::Hug::kOff;
+			a.maxDrop = s.seatedMaxThighDrop;
+			a.freezeDelay = g_world->version() >= 4 ? s.freezeDelay : 0.0f;
+			a.nextCheck = g_clock + 0.25;
+			g_active[id] = std::move(a);
 		};
-		if (wantHug) {
-			auto actorHandle = a_actor->GetHandle();
-			const float freezeDelay = g_world->version() >= 4 ? s.freezeDelay : 0.0f;
-			const float maxDrop = s.seatedMaxThighDrop;
-			const bool  seatReports = s.hug.debug != 0;
-			std::thread([actorHandle, id, serial, freezeDelay, maxDrop, seatReports]() {
-				using clock = std::chrono::steady_clock;
-				auto firstSample = clock::time_point{};
-				auto hugSince = clock::time_point{};
-				float lo = 1000.0f, hi = -1000.0f;
-				int   ticksOn = 0;  // ticks since the hug turned on
-				for (int i = 0; i < 2400; ++i) {  // every 0.25 s while seated, at most 10 min
-					std::this_thread::sleep_for(std::chrono::milliseconds(250));
-					if (hugSince != clock::time_point{}) {
-						++ticksOn;
-						if (seatReports && (ticksOn == 1 || ticksOn == 4 || ticksOn == 8)) {
-							const auto label = std::format("{:.2f} s after the hug turned on", ticksOn * 0.25f);
-							SKSE::GetTaskInterface()->AddTask([id, label]() { settle::official::QueueSeatReport(id, label.c_str()); });
-						}
-						if (freezeDelay <= 0.0f && ticksOn >= 8) {
-							return;
-						}
-					}
-					// 0 waiting, 1 sampled, 2 abort (stood up / re-sat / gone), 3 hug turned on, 4 frozen
-					auto state = std::make_shared<int>(0);
-					auto drop = std::make_shared<float>(-1.0f);
-					auto done = std::make_shared<std::atomic<bool>>(false);
-					const bool hugOn = hugSince != clock::time_point{};
-					const bool freezeNow = hugOn && freezeDelay > 0.0f &&
-						clock::now() - hugSince >= std::chrono::milliseconds(static_cast<int>(freezeDelay * 1000));
-					SKSE::GetTaskInterface()->AddTask([actorHandle, id, serial, state, drop, done, hugOn, freezeNow, maxDrop]() {
-						auto it = g_active.find(id);
-						auto actor = actorHandle.get();
-						if (it == g_active.end() || it->second.serial != serial || !actor || !g_world) {
-							*state = 2;
-						} else if (actor->AsActorState()->GetSitSleepState() != RE::SIT_SLEEP_STATE::kIsSitting) {
-							*state = 0;
-						} else if (freezeNow) {
-							const auto c = g_world->freezeSeatedHug(id);
-							SKSE::log::info("+++ {:08X}: seated hug freeze {} ({})", id, c ? "requested" : "not available", c);
-							*state = 4;
-						} else if (!hugOn) {
-							*drop = ThighDropDegrees(actor.get());
-							if (maxDrop < 0.0f || *drop < 0.0f || *drop <= maxDrop) {  // seated (or check off / legs not found)
-								TurnHugOn(id, actor->GetName(), it->second.swapped);
-								it->second.hug = true;
-								it->second.hugPending = false;
-								if (*drop >= 0.0f) {
-									SKSE::log::info("    {:08X}: seated pose (thighs {:.0f} deg below level)", id, *drop);
-								}
-								*state = 3;
-							} else {
-								*state = 1;
-							}
-						}
-						done->store(true);
-					});
-					// wait for the main thread (up to 30 s: a menu, a long frame); giving up after 1 s left NPCs seated
-					// with no hug or freeze after a stall
-					for (int w = 0; w < 6000 && !done->load(); ++w) {
-						std::this_thread::sleep_for(std::chrono::milliseconds(5));
-					}
-					if (!done->load() || *state == 2 || *state == 4) {
-						return;
-					}
-					if (*state == 3) {
-						hugSince = clock::now();
-						if (freezeDelay <= 0.0f && !seatReports) {
-							return;
-						}
-						continue;
-					}
-					if (*state == 1) {  // not seated: decide once the actor has visibly moved for a while
-						const auto now = clock::now();
-						if (firstSample == clock::time_point{}) {
-							firstSample = now;
-						}
-						lo = std::min(lo, *drop);
-						hi = std::max(hi, *drop);
-						if (hi - lo >= 1.0f && now - firstSample >= std::chrono::seconds(3)) {
-							SKSE::GetTaskInterface()->AddTask([id, serial, lo, hi, maxDrop]() {
-								auto it = g_active.find(id);
-								if (it != g_active.end() && it->second.serial == serial) {
-									it->second.hugPending = false;
-									SKSE::log::info("--- {:08X}: not a seated pose (thighs {:.0f}-{:.0f} deg below level > fSeatedMaxThighDrop {:.0f}): no hug, seat collision only", id, lo, hi, maxDrop);
-								}
-							});
-							return;
-						}
-					}
-				}
-			}).detach();
+		if (settle::official::Running() && !settle::official::WearsCloth(a_actor)) {
+			remember(0);  // nothing to collide or tie: do not even read the furniture
+			g_active[id].noCloth = true;
+			g_active[id].hug = Active::Hug::kOff;
+			return;
 		}
 
 		const auto perfSit = std::chrono::steady_clock::now();  // [perf] timing (logged with bHugDebug)
@@ -1068,7 +927,8 @@ namespace
 			remember(0);
 			return;
 		}
-		const auto mesh = BuildMesh(bodies, s);
+		auto* root3D = a_actor->Get3D(false);
+		const auto mesh = BuildMesh(bodies, s, root3D ? root3D->GetObjectByName("NPC Root [Root]") : nullptr);
 		if (mesh.idx.empty()) {
 			SKSE::log::info("+++ {} ({:08X}) sat in {:08X} '{}': {} triangles, none kept (filter), no collider", a_actor->GetName(), id, a_furn->GetFormID(), furnName, raw);
 			remember(0);
@@ -1095,7 +955,7 @@ namespace
 			a_actor->GetName(), id, a_furn->GetFormID(), furnName, d.triangleCount, raw, d.vertexCount, handle,
 			d.margin, d.penetration, d.friction, s.upFacingOnly ? "up-facing only" : "all triangles");
 		if (mesh.aboveSeat > 0) {
-			SKSE::log::info("    seat at z {:.1f}: {} raised surfaces (armrests, backrest tops) left out", mesh.seatTop, mesh.aboveSeat);
+			SKSE::log::info("    seat at z {:.1f}{}: {} raised surfaces (armrests, backrest tops) left out", mesh.seatTop, mesh.byActor ? "" : " (by size)", mesh.aboveSeat);
 		}
 		remember(handle);
 		if (isPlayer && s.debugObj) {
@@ -1103,42 +963,129 @@ namespace
 		}
 	}
 
-	// Actors that are already seated when a save finishes loading get no TESFurnitureEvent, so their seat
-	// collision / hug would only appear after they stand up and sit again. Re-apply for them once the load
-	// has settled (3D and SMP systems built).
-	void RescanSeated(const char* a_why)
+	std::chrono::steady_clock::time_point g_loadedAt{};  // kPostLoadGame
+
+	// right after loading a save FSMP is still building the outfits
+	bool Settling()
 	{
-		std::thread([why = std::string(a_why)]() {
-			std::this_thread::sleep_for(std::chrono::seconds(3));
-			SKSE::GetTaskInterface()->AddTask([why]() {
-				std::vector<RE::Actor*> actors;
-				if (auto* player = RE::PlayerCharacter::GetSingleton()) {
-					actors.push_back(player);
+		return g_loadedAt != std::chrono::steady_clock::time_point{} && std::chrono::steady_clock::now() - g_loadedAt < std::chrono::seconds(3);
+	}
+
+	// Every frame: the seated hug of everyone who sits. The pose is looked at four times a second; the hug turns on once
+	// the actor is seen seated (thighs near level), or is given up when they visibly move for 3 s without that. The cloth
+	// is locked fHugFreezeDelay after the hug reached FSMP, and again after a change of outfit.
+	void HugTick(double a_dt)
+	{
+		for (auto& [id, a] : g_active) {
+			if (a.hug == Active::Hug::kOff) {
+				continue;
+			}
+			if (a.hug == Active::Hug::kOn) {
+				const bool official = settle::official::Running();  // 1.x: one freeze, straight after the delay
+				const bool ready = official ? settle::official::ReadyToFreeze(id) : a.freezes == 0;
+				a.settled = ready ? a.settled + a_dt : 0.0;
+			}
+			if (g_clock < a.nextCheck) {
+				continue;
+			}
+			a.nextCheck = g_clock + 0.25;
+			auto actor = a.actor.get();
+			if (!actor || actor->AsActorState()->GetSitSleepState() != RE::SIT_SLEEP_STATE::kIsSitting) {
+				continue;  // PollSweep takes care of the ones that left
+			}
+			if (a.hug == Active::Hug::kOn) {
+				if (LoadSettings().hug.debug && a.reports < 3 && g_clock - a.hugAt >= (a.reports == 0 ? 0.25 : a.reports == 1 ? 1.0 : 2.0)) {
+					++a.reports;
+					settle::official::QueueSeatReport(id, std::format("{:.2f} s after the hug turned on", g_clock - a.hugAt).c_str());
 				}
-				if (auto* lists = RE::ProcessLists::GetSingleton()) {
-					for (auto& h : lists->highActorHandles) {
-						if (auto a = h.get()) {
-							actors.push_back(a.get());
-						}
-					}
+				if (a.freezeDelay > 0.0f && a.settled >= a.freezeDelay && a.freezes < 5) {
+					++a.freezes;
+					a.settled = 0.0;
+					const auto c = g_world->freezeSeatedHug(id);
+					SKSE::log::info("+++ {:08X}: seated hug freeze {} ({})", id, c ? "requested" : "not available", c);
 				}
-				int n = 0;
-				for (auto* a : actors) {
-					auto* state = a ? a->AsActorState() : nullptr;
-					if (!state || state->GetSitSleepState() != RE::SIT_SLEEP_STATE::kIsSitting || a->IsOnMount()) {
-						continue;
-					}
-					auto furn = a->GetOccupiedFurniture().get();
-					if (!furn) {
-						continue;
-					}
-					SKSE::log::info("+++ {} ({:08X}) already seated after {}: applying", a->GetName(), a->GetFormID(), why);
-					OnSit(a, furn.get());
-					++n;
+				continue;
+			}
+			const float drop = ThighDropDegrees(actor.get());
+			if (a.maxDrop < 0.0f || drop < 0.0f || drop <= a.maxDrop) {  // seated (or check off / legs not found)
+				TurnHugOn(id, actor->GetName(), a.swapped);
+				a.hug = Active::Hug::kOn;
+				a.hugAt = g_clock;
+				if (drop >= 0.0f) {
+					SKSE::log::info("    {:08X}: seated pose (thighs {:.0f} deg below level)", id, drop);
 				}
-				SKSE::log::info("rescan after {}: {} seated actor(s)", why, n);
-			});
-		}).detach();
+				continue;
+			}
+			if (a.firstSample < 0.0) {
+				a.firstSample = g_clock;
+			}
+			a.lo = std::min(a.lo, drop);
+			a.hi = std::max(a.hi, drop);
+			if (a.hi - a.lo >= 1.0f && g_clock - a.firstSample >= 3.0) {
+				a.hug = Active::Hug::kOff;
+				SKSE::log::info("--- {:08X}: not a seated pose (thighs {:.0f}-{:.0f} deg below level > fSeatedMaxThighDrop {:.0f}): no hug, seat collision only", id, a.lo, a.hi, a.maxDrop);
+			}
+		}
+	}
+
+	// The player and everyone the game is running at full detail.
+	std::vector<RE::NiPointer<RE::Actor>> NearActors()
+	{
+		std::vector<RE::NiPointer<RE::Actor>> out;
+		if (auto* player = RE::PlayerCharacter::GetSingleton()) {
+			out.emplace_back(player);
+		}
+		if (auto* lists = RE::ProcessLists::GetSingleton()) {
+			for (auto& h : lists->highActorHandles) {
+				if (auto a = h.get()) {
+					out.push_back(std::move(a));
+				}
+			}
+		}
+		return out;
+	}
+
+	// Every 0.5 s: someone who already sits when a save or a cell loads, or who sat down too far away, sends no furniture
+	// event any more. Seen seated for 2 s without Settle knowing them: handled like a sit.
+	std::unordered_map<RE::FormID, int> g_unknownSeated;
+
+	void PollSeated(const std::vector<RE::NiPointer<RE::Actor>>& a_actors)
+	{
+		if (Settling()) {
+			return;
+		}
+		const auto s = LoadSettings();
+		if (!s.enabled) {
+			return;
+		}
+		auto*                               player = RE::PlayerCharacter::GetSingleton();
+		std::unordered_map<RE::FormID, int> unknown;
+		int                                 started = 0;
+		for (const auto& a : a_actors) {
+			const auto id = a->GetFormID();
+			auto*      state = a->AsActorState();
+			if (g_active.contains(id) || !state || state->GetSitSleepState() != RE::SIT_SLEEP_STATE::kIsSitting || a->IsOnMount() || !a->Get3D(false)) {
+				continue;
+			}
+			if (a.get() != player && (s.playerOnly || (player && a->GetPosition().GetDistance(player->GetPosition()) > s.maxDistance))) {
+				continue;
+			}
+			auto it = g_unknownSeated.find(id);
+			const int polls = it == g_unknownSeated.end() ? 1 : it->second + 1;
+			if (polls < 4 || started >= 3) {
+				unknown[id] = polls;
+				continue;
+			}
+			auto furn = a->GetOccupiedFurniture().get();
+			if (!furn || !furn->Get3D()) {
+				unknown[id] = polls;
+				continue;
+			}
+			++started;
+			SKSE::log::info("+++ {} ({:08X}) was already seated: applying", a->GetName(), id);
+			OnSit(a.get(), furn.get());
+		}
+		g_unknownSeated = std::move(unknown);
 	}
 
 	// ------------------------------------------------------------------ riding
@@ -1288,29 +1235,15 @@ namespace
 		}
 	}
 
-	std::chrono::steady_clock::time_point g_loadedAt{};  // kPostLoadGame (riders wait for FSMP's rebuild)
-
-	// Settings for the riding poll: read when someone new mounts (at most every 2 s), not on every poll.
+	// Settings for the riding poll: read when someone new mounts, not on every poll.
 	std::optional<Settings> g_rideSettings;
-	std::chrono::steady_clock::time_point g_rideSettingsAt{};
 
-	void PollRiding()
+	void PollRiding(const std::vector<RE::NiPointer<RE::Actor>>& actors)
 	{
 		if (!g_world || g_world->version() < 3) {
 			return;
 		}
 		auto* player = RE::PlayerCharacter::GetSingleton();
-		std::vector<RE::Actor*> actors;
-		if (player) {
-			actors.push_back(player);
-		}
-		if (auto* lists = RE::ProcessLists::GetSingleton()) {
-			for (auto& h : lists->highActorHandles) {
-				if (auto a = h.get()) {
-					actors.push_back(a.get());
-				}
-			}
-		}
 		// on the horse: mounting (waiting for / playing the mount animation) or riding. Applying while the mount
 		// animation plays keeps the ground plane (NPC Root at saddle height) from flattening the skirt meanwhile.
 		auto fullyMounted = [](RE::Actor* a) {
@@ -1328,28 +1261,22 @@ namespace
 			return a->IsOnMount() || (state && state->GetSitSleepState() != RE::SIT_SLEEP_STATE::kNormal);
 		};
 
-		const auto now = std::chrono::steady_clock::now();
-		// right after loading a save FSMP is still building the outfits: wait like RescanSeated does
-		const bool settling = g_loadedAt != std::chrono::steady_clock::time_point{} && now - g_loadedAt < std::chrono::seconds(3);
 		bool newRider = false;
-		for (auto* a : actors) {
-			if (a && fullyMounted(a) && !g_riding.contains(a->GetFormID()) && !g_active.contains(a->GetFormID())) {
+		for (const auto& a : actors) {
+			if (fullyMounted(a.get()) && !g_riding.contains(a->GetFormID())) {
 				newRider = true;
 			}
 		}
-		if (!g_rideSettings || (newRider && now - g_rideSettingsAt > std::chrono::seconds(2))) {
+		if (!g_rideSettings || newRider) {
 			g_rideSettings = LoadSettings();
-			g_rideSettingsAt = now;
 		}
 		const auto& s = *g_rideSettings;
 		// Riding fixes: ground plane off + horse collider (both versions); the riding hug (leg ties) only with bRidingHug.
 		const bool on = s.enabled && (s.ridingHug || s.ride.groundOff > 0.f || s.horseCollider);
 
 		std::unordered_set<RE::FormID> seen;
-		for (auto* a : actors) {
-			if (!a) {
-				continue;
-			}
+		for (const auto& actor : actors) {
+			auto* a = actor.get();
 			const auto id = a->GetFormID();
 			const bool inRange = a == player || (!s.playerOnly && (!player || a->GetPosition().GetDistance(player->GetPosition()) <= s.maxDistance));
 			if (g_riding.contains(id)) {
@@ -1365,7 +1292,7 @@ namespace
 			if (on && inRange && fullyMounted(a) && g_active.contains(id)) {
 				RemoveFor(id, "mounted a horse");  // a furniture entry that never got its stand-up event
 			}
-			if (on && inRange && !settling && fullyMounted(a) && !g_active.contains(id)) {
+			if (on && inRange && !Settling() && fullyMounted(a) && !g_active.contains(id)) {
 				seen.insert(id);
 				auto params = s.ride;
 				params.size = sizeof(params);
@@ -1382,14 +1309,16 @@ namespace
 				for (const auto& o : overrides)
 					if (o.ignore)
 						skip.push_back(o.path.c_str());
-				const auto n = rebuild ? g_world->setSeatedHug(id, &params, skip.data(), static_cast<std::uint32_t>(skip.size())) : 0;
+				if (rebuild) {
+					g_world->setSeatedHug(id, &params, skip.data(), static_cast<std::uint32_t>(skip.size()));
+				}
 				g_riding[id] = { a->GetHandle(), AddHorseCollider(a, s), rebuild };
 				if (s.ride.debug || s.hug.debug) {
 					settle::official::SetRideProbe(id, true);
 				}
 				auto* rs = a->AsActorState();
-				SKSE::log::info("+++ {} ({:08X}): riding on ({}), {} hug constraints (ground plane {}, riding hug {})",
-					a->GetName(), id, rs && rs->GetSitSleepState() == RE::SIT_SLEEP_STATE::kRidingMount ? "mounted" : "mounting", n,
+				SKSE::log::info("+++ {} ({:08X}): riding on ({}; ground plane {}, riding hug {})",
+					a->GetName(), id, rs && rs->GetSitSleepState() == RE::SIT_SLEEP_STATE::kRidingMount ? "mounted" : "mounting",
 					params.groundOff > 0.f ? "off" : "kept", s.ridingHug ? "on" : "off");
 			}
 		}
@@ -1404,17 +1333,62 @@ namespace
 		}
 	}
 
-	void StartRidingPoll()
+	double g_nextPoll = 0.0;
+	double g_inWorld = 0.0;  // seconds the player has been in the world (for the in-game message)
+
+	// Every 0.5 s: outfit changes and 3D reloads while seated.
+	void PollOutfits()
 	{
-		std::thread([]() {
-			for (;;) {
-				std::this_thread::sleep_for(std::chrono::milliseconds(500));
-				SKSE::GetTaskInterface()->AddTask([]() {
-					PollSweep();
-					PollRiding();
-				});
+		std::vector<std::pair<RE::ActorHandle, RE::ObjectRefHandle>> dressed;
+		for (const auto& [id, a] : g_active) {
+			if (!a.noCloth) {
+				settle::official::Refresh(id);
+			} else if (auto actor = a.actor.get(); actor && settle::official::WearsCloth(actor.get())) {
+				dressed.emplace_back(a.actor, a.furnitureRef);
 			}
-		}).detach();
+		}
+		for (const auto& [actorHandle, furnHandle] : dressed) {  // put on SMP cloth while seated: like a new sit
+			auto actor = actorHandle.get();
+			auto furn = furnHandle.get();
+			if (actor && furn) {
+				OnSit(actor.get(), furn.get());
+			}
+		}
+	}
+
+	// Every frame, on the main thread (MainQueue.h).
+	void EveryFrame()
+	{
+		static auto last = std::chrono::steady_clock::now();
+		const auto  now = std::chrono::steady_clock::now();
+		const double dt = std::min(std::chrono::duration<double>(now - last).count(), 0.1);
+		last = now;
+
+		auto* ui = RE::UI::GetSingleton();
+		if (ui && !ui->GameIsPaused()) {
+			g_clock += dt;
+			auto* player = RE::PlayerCharacter::GetSingleton();
+			g_inWorld = player && player->Get3D(false) ? g_inWorld + dt : 0.0;
+			if (g_inWorld > 5.0) {
+				if (const auto notice = settle::official::TakeNotice(); !notice.empty()) {
+					RE::SendHUDMessage::ShowHUDMessage(notice.c_str());
+				}
+			}
+			if (g_world && !settle::official::TurnedOff()) {
+				HugTick(dt);
+				if (g_clock >= g_nextPoll) {
+					g_nextPoll = g_clock + 0.5;
+					PollSweep();
+					const auto actors = NearActors();
+					PollRiding(actors);
+					PollSeated(actors);
+					PollOutfits();
+				}
+			}
+		}
+		if (g_world) {
+			settle::official::EveryFrame();
+		}
 	}
 
 	class FurnitureSink final : public RE::BSTEventSink<RE::TESFurnitureEvent>
@@ -1431,12 +1405,12 @@ namespace
 			if (!a_event || !a_event->actor || !a_event->targetFurniture) {
 				return RE::BSEventNotifyControl::kContinue;
 			}
-			// events arrive on several threads: do the work on the main thread
+			// events arrive on several threads: the work is done on the main thread
 			const bool enter = a_event->type == RE::TESFurnitureEvent::FurnitureEventType::kEnter;
 			auto actorHandle = a_event->actor->GetHandle();
 			auto furnHandle = a_event->targetFurniture->GetHandle();
 			const auto actorID = a_event->actor->GetFormID();
-			SKSE::GetTaskInterface()->AddTask([enter, actorHandle, furnHandle, actorID]() {
+			settle::mainq::Post([enter, actorHandle, furnHandle, actorID]() {
 				if (!enter) {
 					RemoveFor(actorID, "stood up");
 					return;
@@ -1471,6 +1445,8 @@ namespace
 
 	void OnMessage(SKSE::MessagingInterface::Message* a_msg)
 	{
+		// loading a save can be announced on another thread than the one Settle works on
+		std::scoped_lock guard(settle::mainq::Lock());
 		switch (a_msg->type) {
 		case SKSE::MessagingInterface::kPostLoad:
 			if (!SKSE::GetMessagingInterface()->RegisterListener("hdtsmp64", OnFsmpMessage)) {
@@ -1482,19 +1458,18 @@ namespace
 				// Settle 2.0: no fork DLL -> official FSMP, through generated physics copies and DynamicHDT
 				g_world = settle::official::Get();
 				if (g_world) {
-					settle::official::InstallLateFrameHook();
 					SKSE::log::info("official FSMP mode (no Settle FSMP build): seat collision, leg hug, leg collider, freeze and riding through generated physics copies");
 				} else {
 					SKSE::log::error("no FSMP world-collision interface and the official-FSMP mode could not start. Seat collision is OFF.");
 				}
 			}
-			RE::ScriptEventSourceHolder::GetSingleton()->AddEventSink<RE::TESFurnitureEvent>(FurnitureSink::Get());
 			if (g_world) {
-				StartRidingPoll();
+				RE::ScriptEventSourceHolder::GetSingleton()->AddEventSink<RE::TESFurnitureEvent>(FurnitureSink::Get());
 			}
+			settle::mainq::Start(EveryFrame);
 			{
 				const auto s = LoadSettings();
-				SKSE::log::info("kDataLoaded: furniture sink registered; settings: enabled {}, playerOnly {}, maxDistance {:.0f}, upFacingOnly {} (minZ {:.2f}), margin {:.1f}, penetration {:.1f}, friction {:.2f}, seatSwap {}",
+				SKSE::log::info("kDataLoaded: settings: enabled {}, playerOnly {}, maxDistance {:.0f}, upFacingOnly {} (minZ {:.2f}), margin {:.1f}, penetration {:.1f}, friction {:.2f}, seatSwap {}",
 					s.enabled, s.playerOnly, s.maxDistance, s.upFacingOnly, s.upFacingMinZ, s.margin, s.penetration, s.friction, s.seatSwap);
 				SKSE::log::info("  auto hug {}: tMin {:.2f}, tMax {:.2f}, maxDist {:.1f}, linearLimit {:.1f}, angularLimit {:.2f}, stiffness {:.0f}/{:.0f}, damping {:.2f}, backLift {:.1f}",
 					s.autoHug, s.hug.tMin, s.hug.tMax, s.hug.maxDist, s.hug.linearLimit, s.hug.angularLimit, s.hug.linearStiffness, s.hug.angularStiffness, s.hug.damping, s.hug.backLift);
@@ -1510,14 +1485,13 @@ namespace
 			break;
 		case SKSE::MessagingInterface::kPostLoadGame:
 			g_loadedAt = std::chrono::steady_clock::now();
+			g_unknownSeated.clear();
 			settle::official::OnSaveLoaded();
-			if (g_world) {
-				RescanSeated("loading a save");
-			}
 			break;
 		case SKSE::MessagingInterface::kNewGame:
 			RideOffAll("new game");
 			RemoveAll("new game");
+			g_unknownSeated.clear();
 			break;
 		default:
 			break;

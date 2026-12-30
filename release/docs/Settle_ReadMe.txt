@@ -1,4 +1,4 @@
-Settle - Seat Collision for SMP Cloth  2.0.1
+Settle - Seat Collision for SMP Cloth  2.0.2
 ============================================
 
 What it does
@@ -45,6 +45,21 @@ Known limits
 - The experimental horse collider of 1.x (bHorseCollider) is not available in 2.0.
 
 Changelog
+- 2.0.2: fixed a possible crash when an actor who had used a seat was reloaded (outfit change, area or save load) and sat
+  down again.
+  Settle turns itself off with a message when Faster HDT-SMP's DynamicHDT script is missing, instead of
+  calling it again and again (possible crash).
+  All work on actors now runs on the game's main thread, one actor per frame.
+  Moving straight from one chair to another uses the new chair's shape.
+  The seat is found by where the actor sits: works on thrones with a big base and benches joined to a table.
+  Very detailed furniture keeps the part under the actor.
+  Outfits changed or reloaded while seated get the seat collision and leg hug again.
+  Actors who already sit when you arrive, or who sat down too far away, are picked up.
+  Outfits whose physics file names shapes they do not wear, two worn items with the same shape name, and several worn
+  pieces sharing one physics file are handled.
+  Much less work per sit: the inventory is read once instead of up to 64 times, physics files are kept for a while, and
+  actors without SMP cloth are skipped.
+  The freeze waits while a menu pauses the game.
 - 2.0.1: much less work when an NPC gets the leg hug or the freeze (about 2.5x faster): less of a hitch when NPCs sit down.
   Outfits no longer keep their seated physics after loading a save made while sitting, or when a seated NPC
   unloads and comes back.
