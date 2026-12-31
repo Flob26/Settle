@@ -250,6 +250,7 @@ namespace RE
 	};
 	struct NiNode : NiAVObject
 	{
+		static NiNode* Create(int) { return new NiNode; }
 		std::vector<NiPointer<NiAVObject>>  children;
 		std::vector<NiPointer<NiAVObject>>& GetChildren() { return children; }
 		NiNode*                             AsNode() override { return this; }
@@ -405,7 +406,8 @@ namespace RE
 		InventoryChanges               changes{ &invP };
 		static inline int              inventoryPasses = 0;
 		using TESObjectREFR::Get3D;
-		NiAVObject*       Get3D(bool) const { return root.get(); }
+		NiPointer<NiNode> root1;  // the 1st-person skeleton
+		NiAVObject*       Get3D(bool a_first) const { return a_first && root1 ? root1.get() : root.get(); }
 		NiAVObject*       Get3D1(bool) const { return root.get(); }
 		TESNPC*           GetActorBase() { return &npc; }
 		TESRace*          GetRace() { return &race; }

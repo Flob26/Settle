@@ -124,6 +124,59 @@ int main(int argc, char** argv)
 	Stand(w, c1); Run(5); Check(Home(w), "clean");
 	before = Logged("seat swap '"); Sit(a, c1); Run(2); Check(Logged("seat swap '") == before, "not for others"); Stand(a, c1); Run(4); Check(Home(a), "clean");
 
+	std::cout << "11b how many rebuilds one sit and stand costs\n";
+	{
+		RE::files["meshes\\scarf.xml"] = Xml({ "Scarf" }); auto scarf = MakeOutfit("scarf", "meshes\\scarf.xml", { "Scarf" });
+		RE::files["meshes\\pack.xml"] = Xml({ "PackNamedOtherwise" }); auto pack = MakeOutfit("pack", "meshes\\pack.xml", { "Pack" });
+		auto cycle = [&](RE::Actor* x, bool event = true) {
+			const int was = rebuilds;
+			x->furniture = c1->id; x->pos = c1->pos; x->st.s = RE::SIT_SLEEP_STATE::kIsSitting; Pose(x, true); if (event) Event(x, c1, true);
+			Run(.6); const int sit = rebuilds - was;
+			Check(Sys(x, 0).ties == 1 || Sys(x, (int)fsmp[x->id].size() / 2).ties == 1, "seat and hug there after 0.6 s");
+			Run(10); const int stay = rebuilds - was - sit;
+			Stand(x, c1); Run(4);
+			return std::array{ sit, stay, rebuilds - was - sit - stay };
+		};
+		auto* n = Npc(0x105, { 0, 160, 0 }, { dress, scarf });
+		auto c = cycle(n); Check(c == std::array{ 2, 0, 2 }, std::format("two pieces: {} for the sit, {} while seated, {} for the stand", c[0], c[1], c[2])); Check(Home(n), "clean");
+		auto* m = Npc(0x106, { 0, 200, 0 }, { dress, pack }); const int again = Logged("applying again");
+		c = cycle(m); Check(c[0] + c[1] + c[2] <= 4 && Logged("applying again") == again, std::format("a piece that is never found is not applied over and over ({} {} {})", c[0], c[1], c[2]));
+		clothSwing = 30; const int resets0 = resetsDone;
+		for (int i = 0; i < 4; ++i) cycle(n);
+		Check(resetsDone == resets0 + 1, std::format("an outfit that always hangs far out is reset once, not every time ({})", resetsDone - resets0));
+		clothSwing = 60; cycle(n); Check(resetsDone == resets0 + 2, "really caught: still reset"); clothSwing = 5;
+		for (bool before : { false, true }) {
+			Load3D(pc, { dress }); FirstPerson(pc, before); Run(1);
+			for (int i = 0; i < 2; ++i) {
+				const int first = firstRebuilds; c = cycle(pc);
+				Check(Home(pc), "player: clean");
+				std::cout << "        1st-person copy " << (before ? "first" : "last") << ": " << c[0] << " " << c[1] << " " << c[2] << ", of these on the 1st-person skeleton " << firstRebuilds - first << "\n";
+				if (!before && direct) Check(c == std::array{ 1, 0, 1 }, "player: one rebuild to sit, one to stand");
+			}
+			// a save loads while seated, the 3D stays: the 1st-person copy must not hide that the visible one is on an old file
+			Sit(pc, c1); Run(3); Msg(SKSE::MessagingInterface::kPreLoadGame); vm.calls.clear(); Msg(SKSE::MessagingInterface::kPostLoadGame); Run(15);
+			bool seat = false; for (auto& i : fsmp[pc->id]) seat |= !i.first && i.sys.seat && i.sys.ties == 1;
+			Check(seat, "player: right after a load while seated"); Stand(pc, c1); Run(6); Check(Home(pc), "player: clean");
+		}
+		// a piece whose only swap does not look like one on the 3rd-person skeleton (seen with a cape)
+		Unequip(pc, dress); Load3D(pc, {}); pc->root1 = Skeleton(pc); Equip(pc, scarf); Equip(pc, dress);
+		for (auto& i : fsmp[pc->id]) i.first = i.nif == scarf.xml;
+		for (int i = 0; i < 2; ++i) {
+			const int bad = Logged("swap failed"); const int was = rebuilds;
+			pc->furniture = c1->id; pc->pos = c1->pos; pc->st.s = RE::SIT_SLEEP_STATE::kIsSitting; Pose(pc, true); Event(pc, c1, true); Run(8); const int sit = rebuilds - was; Stand(pc, c1); Run(4);
+			Check(sit == 2 && rebuilds - was - sit == 2 && Logged("swap failed") == bad, std::format("player: cape taken as done ({} {})", sit, rebuilds - was - sit));
+			Check(Home(pc), "player: cape and dress back home");
+		}
+		// one piece fails: the other one is not measured and rebuilt again
+		{
+			const int was = rebuilds, tries = Logged("a physics swap failed");
+			pc->furniture = c1->id; pc->pos = c1->pos; pc->st.s = RE::SIT_SLEEP_STATE::kIsSitting; Pose(pc, true); refuse = 1; Event(pc, c1, true); Run(8);
+			Check(refuse == 0 && rebuilds - was == 2 && Logged("a physics swap failed") == tries + 1, std::format("a retry redoes only the piece that failed ({} rebuilds)", rebuilds - was));
+			Stand(pc, c1); Run(4); Check(Home(pc), "player: clean");
+		}
+		pc->inv.clear(); pc->invP.clear(); pc->root1.reset(); Load3D(pc, {}); Equip(pc, dress); pc->pos = {}; Pose(pc, false); Run(2);
+	}
+
 	std::cout << "12 soak: everything at random\n";
 	std::mt19937 g(7); std::vector<RE::Actor*> who{ a, b, w, pc }; std::vector<RE::TESObjectREFR*> on(4, nullptr); std::vector<Outfit> wear{ dress, dress, robe, dress };
 	std::vector<RE::TESObjectREFR*> chairs{ c1, MakeFurniture({ 300, 100, 0 }, [] { std::vector<Tri3> t; Box(t, {}, 20, 20, 20, 26); return t; }()), MakeFurniture({ -300, 100, 50 }, chair) };

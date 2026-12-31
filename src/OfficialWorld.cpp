@@ -476,6 +476,21 @@ namespace settle::official
 
 		// ---------------------------------------------------------------- no flash while FSMP rebuilds
 
+		bool Differs(const RE::NiTransform& a, const RE::NiTransform& b)
+		{
+			if (a.translate.GetDistance(b.translate) > 0.01f) {
+				return true;
+			}
+			for (int i = 0; i < 3; ++i) {
+				for (int j = 0; j < 3; ++j) {
+					if (std::fabs(a.rotate.entry[i][j] - b.rotate.entry[i][j]) > 0.001f) {
+						return true;
+					}
+				}
+			}
+			return false;
+		}
+
 		// FSMP rebuilds an outfit inside SwapPhysicsFile (createOrUpdateSystem): it puts the whole skeleton into the
 		// reference pose, updates it, reads the outfit, puts the animated pose back and updates it again. Two things are
 		// not put back: the simulated bones (cloth, hair) stay in their rest pose until FSMP's next frame sync, and every
@@ -488,10 +503,30 @@ namespace settle::official
 			{
 				auto* third = a_actor->Get3D(false);
 				Add(third);
+				// a mark on the 3rd-person skeleton: an empty node of Settle's own, put out of place. Updating the skeleton (the
+				// first thing a rebuild does) puts it right.
+				if (auto* npcRoot = third ? third->GetObjectByName("NPC Root [Root]") : nullptr; npcRoot && npcRoot->AsNode()) {
+					if (mark.reset(RE::NiNode::Create(0)); mark) {
+						mark->name = "SettleMark";
+						parent.reset(npcRoot->AsNode());
+						parent->AttachChild(mark.get(), true);
+						mark->world.translate.z = kOutOfPlace;
+					}
+				}
 				if (auto* first = a_actor->Get3D(true); first != third) {
 					Add(first);  // the player's 1st-person skeleton
 				}
 			}
+			~KeepShown()
+			{
+				if (mark && mark->parent == parent.get()) {
+					parent->DetachChild(mark.get());
+				}
+			}
+			KeepShown(const KeepShown&) = delete;
+			KeepShown& operator=(const KeepShown&) = delete;
+			// Whether FSMP has just rebuilt an item on the 3rd-person skeleton.
+			bool ThirdRebuilt() const { return mark && mark->world.translate.z != kOutOfPlace; }
 			void PutBack()
 			{
 				for (auto& n : nodes) {
@@ -521,22 +556,9 @@ namespace settle::official
 			}
 
 			std::vector<Node> nodes;
+			static constexpr float    kOutOfPlace = -1.0e6f;
+			RE::NiPointer<RE::NiNode> mark, parent;
 		};
-
-		bool Differs(const RE::NiTransform& a, const RE::NiTransform& b)
-		{
-			if (a.translate.GetDistance(b.translate) > 0.01f) {
-				return true;
-			}
-			for (int i = 0; i < 3; ++i) {
-				for (int j = 0; j < 3; ++j) {
-					if (std::fabs(a.rotate.entry[i][j] - b.rotate.entry[i][j]) > 0.001f) {
-						return true;
-					}
-				}
-			}
-			return false;
-		}
 
 		// How far the actor's simulated bones hang from where their rest pose would put them on the body as it is now.
 		float RestGap(RE::NiAVObject* a_obj, const RE::NiTransform& a_restParent, bool a_simulated, int a_depth = 0)
@@ -562,20 +584,23 @@ namespace settle::official
 
 		// ---------------------------------------------------------------- DynamicHDT
 
+		// A swap's answer: done or not, and whether it is known to have been the actor's 3rd-person skeleton.
+		using Then = std::function<void(bool a_ok, bool a_third)>;
+
 		class SwapCallback final : public RE::BSScript::IStackCallbackFunctor
 		{
 		public:
-			explicit SwapCallback(std::function<void(bool)> a_then) : then(std::move(a_then)) {}
+			explicit SwapCallback(Then a_then) : then(std::move(a_then)) {}
 			void operator()(RE::BSScript::Variable a_result) override
 			{
 				const bool ok = a_result.IsBool() && a_result.GetBool();
 				auto fn = then;
-				mainq::Post([fn, ok]() { fn(ok); });
+				mainq::Post([fn, ok]() { fn(ok, false); });
 			}
 			void SetObject(const RE::BSTSmartPointer<RE::BSScript::Object>&) override {}
 
 		private:
-			std::function<void(bool)> then;
+			Then then;
 		};
 
 		// Generated files nobody has opened yet. The first read of a new file is slow (virus scanner, MO2's virtual folder:
@@ -609,7 +634,7 @@ namespace settle::official
 		{
 			RE::FormID                id;
 			std::string               from, to;
-			std::function<void(bool)> then;
+			Then                      then;
 			PerfClock::time_point     since;
 		};
 		std::deque<WaitingSwap> g_swaps;
@@ -622,15 +647,19 @@ namespace settle::official
 				const auto t0 = PerfClock::now();
 				KeepShown  shown(a_actor);
 				if (const auto ok = fsmp::SwapPhysicsFile(a_actor, a_swap.from, a_swap.to)) {
+					const bool third = *ok && shown.ThirdRebuilt();
 					shown.PutBack();
 					if (*ok) {
 						const double ms = Ms(t0, PerfClock::now());
 						if (g_perfLog) {
 							SKSE::log::info("[perf] {:08X} FSMP's rebuild {:.1f} ms", a_swap.id, ms);
+							if (!third) {
+								SKSE::log::info("[perf] {:08X} not seen on the 3rd-person skeleton: '{}'", a_swap.id, a_swap.from);
+							}
 						}
 						PerfNote(std::format("{:08X} FSMP's rebuild {:.1f} ms", a_swap.id, ms));
 					}
-					mainq::Post([then = std::move(a_swap.then), ok = *ok]() { then(ok); });
+					mainq::Post([then = std::move(a_swap.then), ok = *ok, third]() { then(ok, third); });
 					return true;
 				}
 			}
@@ -660,11 +689,11 @@ namespace settle::official
 			g_swaps.pop_front();
 			auto* actor = RE::TESForm::LookupByID<RE::Actor>(swap.id);
 			if (!actor || !SwapNow(actor, swap)) {
-				swap.then(false);
+				swap.then(false, false);
 			}
 		}
 
-		bool SwapOnce(RE::Actor* a_actor, const std::string& a_old, const std::string& a_new, std::function<void(bool)> a_then)
+		bool SwapOnce(RE::Actor* a_actor, const std::string& a_old, const std::string& a_new, Then a_then)
 		{
 			if (!a_actor || g_off) {
 				return false;
@@ -684,33 +713,72 @@ namespace settle::official
 		// The repeats run a few frames later; if a newer swap of the same item started meanwhile (a_latest returns the
 		// item's path Settle wants now), the lagging skeleton is moved straight to that path instead, so both
 		// skeletons always end on the newest file.
+		// FSMP itself never builds physics for the 1st-person skeleton; a swap there is a full rebuild nobody sees. So a
+		// swap from the outfit's own file stops once every piece on the 3rd-person skeleton has it, and the 1st-person copy
+		// stays on its own file. A 1st-person copy that did get a Settle file (it came first) is found when that is left.
 		using Latest = std::function<std::string()>;
 
-		void SwapRest(RE::FormID a_id, std::string a_old, std::string a_new, int a_n, int a_max, Latest a_latest)
+		struct Repeat
 		{
-			auto* actor = RE::TESForm::LookupByID<RE::Actor>(a_id);
-			if (!actor || a_n > a_max) {
-				return;
-			}
-			if (a_latest) {
-				auto now = a_latest();
-				if (!now.empty() && Lower(now) != Lower(a_new)) {
-					if (Lower(now) == Lower(a_old)) {
-						return;  // the item went back to the old path: a skeleton still on it is already right
-					}
-					SKSE::log::info("    {:08X}: '{}' -> '{}' became '{}' -> '{}' (a newer swap started)", a_id, a_old, a_new, a_old, now);
-					a_new = std::move(now);
+			RE::FormID                id;
+			std::string               from, to;
+			int                       max;         // at most this many swaps
+			int                       copies;      // pieces to change on the 3rd-person skeleton
+			bool                      own;         // from the outfit's own file
+			bool                      doubt;       // FSMP may still run another file on the 3rd-person skeleton (see Apply, item.uncertain)
+			Latest                    latest;
+			std::function<void(bool)> then;
+			int                       done = 0, thirds = 0;
+		};
+		bool g_thirdSeen = false;  // which skeleton a swap changed can be told in this game
+
+		void SwapRest(std::shared_ptr<Repeat> r);
+
+		void SwapAnswered(std::shared_ptr<Repeat> r, bool ok, bool third)
+		{
+			if (ok) {
+				++r->done;
+				r->thirds += third;
+				g_thirdSeen |= third;
+				if (r->done > 1) {
+					SKSE::log::info("    {:08X}: '{}' -> '{}': also swapped on another piece or skeleton ({})", r->id, r->from, r->to, r->done);
 				}
 			}
-			SwapOnce(actor, a_old, a_new, [a_id, a_old, a_new, a_n, a_max, a_latest](bool ok) {
-				if (ok) {
-					SKSE::log::info("    {:08X}: '{}' -> '{}': also swapped on another piece or skeleton ({})", a_id, a_old, a_new, a_n);
-					SwapRest(a_id, a_old, a_new, a_n + 1, a_max, a_latest);
-				}
-			});
+			// The visible piece may be on a file confirmed earlier: then a swap that only reached the 1st-person copy is not
+			// the answer. Without that doubt a swap FSMP accepted counts, whichever skeleton it seems to have been on.
+			const bool open = r->doubt && r->id == 0x14 && r->own && g_thirdSeen && r->done > 0 && r->thirds == 0;
+			const bool more = ok && r->done < r->max && !(r->own && r->thirds >= r->copies);
+			if (r->then && !(open && more)) {
+				std::exchange(r->then, nullptr)(r->done > 0 && !open);
+			}
+			if (more) {
+				SwapRest(std::move(r));
+			}
 		}
 
-		bool Swap(RE::Actor* a_actor, const std::string& a_old, const std::string& a_new, std::function<void(bool)> a_then, Latest a_latest, int a_copies)
+		void SwapRest(std::shared_ptr<Repeat> r)
+		{
+			auto* actor = RE::TESForm::LookupByID<RE::Actor>(r->id);
+			bool  go = actor != nullptr;
+			if (go && r->latest) {
+				auto now = r->latest();
+				if (!now.empty() && Lower(now) != Lower(r->to)) {
+					if (Lower(now) == Lower(r->from)) {
+						go = false;  // the item went back to the old path: a skeleton still on it is already right
+					} else {
+						SKSE::log::info("    {:08X}: '{}' -> '{}' became '{}' -> '{}' (a newer swap started)", r->id, r->from, r->to, r->from, now);
+						r->to = std::move(now);
+					}
+				}
+			}
+			if (!go || !SwapOnce(actor, r->from, r->to, [r](bool ok, bool third) { SwapAnswered(r, ok, third); })) {
+				if (r->then) {
+					std::exchange(r->then, nullptr)(true);  // superseded: the newer swap has its own answer
+				}
+			}
+		}
+
+		bool Swap(RE::Actor* a_actor, const std::string& a_old, const std::string& a_new, bool a_own, std::function<void(bool)> a_then, Latest a_latest, int a_copies, bool a_doubt = false)
 		{
 			if (!a_actor) {
 				return false;
@@ -719,18 +787,17 @@ namespace settle::official
 			const auto t0 = PerfClock::now();
 			PerfNote(std::format("{:08X} swap sent", id));
 			const int max = id == 0x14 ? std::max(3, a_copies * 2 + 1) : a_copies;  // the player: also the 1st-person skeleton
-			return SwapOnce(a_actor, a_old, a_new, [id, t0, a_old, a_new, max, then = std::move(a_then), latest = std::move(a_latest)](bool ok) {
+			auto      r = std::make_shared<Repeat>(Repeat{ id, a_old, a_new, max, a_copies, a_own, a_doubt, std::move(a_latest), std::move(a_then) });
+			return SwapOnce(a_actor, a_old, a_new, [id, t0, r](bool ok, bool third) {
 				const double ms = Ms(t0, PerfClock::now());
 				if (g_perfLog) {
 					SKSE::log::info("[perf] {:08X} FSMP answered the swap after {:.0f} ms ({})", id, ms, ok ? "ok" : "failed");
 				}
 				PerfNote(std::format("{:08X} swap answered after {:.0f} ms", id, ms));
-				if (ok && max > 1) {
-					SwapRest(id, a_old, a_new, 2, max, latest);
-				}
-				then(ok);
+				SwapAnswered(r, ok, third);
 			});
 		}
+
 
 
 		// Writes a generated physics file (named by its content, so identical copies are written once). Returns its
@@ -871,6 +938,7 @@ namespace settle::official
 			int                                  missing = 0;  // Applies in a row that found none (3D not attached yet)
 			std::uint32_t                        loadGen = 0;  // g_loadGen when this item was last checked against 'ran'
 			bool                                 uncertain = false;  // which file FSMP runs is not known (see Apply)
+			bool                                 failed = false;     // its last swap failed
 			int                                  ranRetries = 0;     // swaps from the last confirmed file that failed (OnSwapFailed)
 
 			void DropClones()
@@ -905,9 +973,11 @@ namespace settle::official
 			std::chrono::steady_clock::time_point changedSince{};
 			bool                             retry = false;  // a swap failed: apply again
 			int                              retries = 0;
+			bool                             onlyFailed = false;  // the next Apply is a retry: leave the pieces that worked alone
 			int                              pending = 0;        // swaps sent and not answered yet
 			std::chrono::steady_clock::time_point pendingSince{};  // the last one sent
 			bool                             awaiting3D = false;  // unloaded with an item maybe still on a Settle copy
+			std::chrono::steady_clock::time_point holdUntil{};   // the seat waits this long for the hug (HoldSeat)
 			std::chrono::steady_clock::time_point applyAt{};     // apply again at this time (WatchReturns)
 		};
 
@@ -1125,7 +1195,7 @@ namespace settle::official
 						item.standing = a_new;
 						if (Lower(item.current) == Lower(a_old)) {
 							item.current = a_new;
-							return Swap(actor, a_old, a_new, Confirm(a_actor, key, a_old, a_new), LatestOf(a_actor, key), item.copies);
+							return Swap(actor, a_old, a_new, Lower(a_old) == Lower(item.nif), Confirm(a_actor, key, a_old, a_new), LatestOf(a_actor, key), item.copies);
 						}
 						QueueApply(st);
 						return true;
@@ -1146,7 +1216,7 @@ namespace settle::official
 				item.copies = w->copies;
 				item.loadGen = g_loadGen;
 				st.items[Lower(w->path)] = item;
-				return Swap(actor, item.nif, a_new, Confirm(a_actor, Lower(item.nif), item.nif, a_new), LatestOf(a_actor, Lower(item.nif)), item.copies);
+				return Swap(actor, item.nif, a_new, true, Confirm(a_actor, Lower(item.nif), item.nif, a_new), LatestOf(a_actor, Lower(item.nif)), item.copies);
 			}
 
 			std::uint32_t setSeatedHug(std::uint32_t a_actor, const hdt::world::HugParams* params, const char* const* skipPaths, std::uint32_t skipCount) override
@@ -1195,6 +1265,14 @@ namespace settle::official
 				return 1;
 			}
 
+			// The seat's change waits up to a_seconds for the hug, so that both are one rebuild.
+			void HoldSeat(RE::FormID a_actor, double a_seconds)
+			{
+				if (auto it = actors.find(a_actor); it != actors.end()) {
+					it->second.holdUntil = std::chrono::steady_clock::now() + std::chrono::milliseconds(static_cast<int>(a_seconds * 1000));
+				}
+			}
+
 			void QueueReport(RE::FormID a_actor, std::string a_label) { reportQueue.emplace_back(a_actor, std::move(a_label)); }
 
 			void Report(RE::FormID a_actor, const std::string& a_label, const hug::Live& a_live)
@@ -1237,10 +1315,15 @@ namespace settle::official
 					return;
 				}
 				// One actor's change per frame: a room full of people sitting down is spread out instead of one long frame.
-				while (!applyQueue.empty()) {
-					const auto id = applyQueue.front();
-					applyQueue.pop_front();
+				const auto frame = std::chrono::steady_clock::now();
+				for (std::size_t q = 0; q < applyQueue.size();) {
+					const auto id = applyQueue[q];
 					auto it = actors.find(id);
+					if (it != actors.end() && it->second.applyQueued && it->second.seatOn && !it->second.hugOn && frame < it->second.holdUntil) {
+						++q;
+						continue;
+					}
+					applyQueue.erase(applyQueue.begin() + q);
 					if (it == actors.end() || !it->second.applyQueued) {
 						continue;
 					}
@@ -1366,8 +1449,9 @@ namespace settle::official
 				};
 			}
 
-			void QueueApply(ActorState& st)
+			void QueueApply(ActorState& st, bool a_onlyFailed = false)
 			{
+				st.onlyFailed = a_onlyFailed && (st.onlyFailed || !st.applyQueued);
 				if (st.applyQueued) {
 					return;
 				}
@@ -1482,6 +1566,7 @@ namespace settle::official
 					QueueApply(s->second);
 					return;
 				}
+				item.failed = true;
 				if (s->second.retries < 3) {
 					s->second.retry = true;
 				}
@@ -1546,12 +1631,14 @@ namespace settle::official
 					if (!changed && item.shape && !Contains(root3D, item.shape.get())) {
 						changed = true;  // FSMP built it anew
 					}
-					if (!changed && item.missing > 0 && item.missing < 5) {
-						changed = true;  // its 3D was not there yet the last time
-					}
+				}
+				// a piece whose 3D was not there the last time: apply again only if it is there now
+				bool waiting = false, onlyFailed = false;
+				for (auto& [key, item] : st.items) {
+					waiting |= !changed && item.missing > 0 && item.missing < 5;
 				}
 				const auto now = std::chrono::steady_clock::now();
-				if (changed) {
+				if (changed || waiting) {
 					if (st.changedSince == std::chrono::steady_clock::time_point{}) {
 						st.changedSince = now;
 						return;
@@ -1559,9 +1646,27 @@ namespace settle::official
 					if (now - st.changedSince < std::chrono::milliseconds(1000)) {
 						return;
 					}
+					if (!changed) {
+						for (auto& [key, item] : st.items) {
+							if (item.missing > 0 && item.missing < 5) {
+								const auto physics = LoadPhysics(item.standing);
+								changed |= physics && !FindItem(root3D, physics->model, 1, {}).empty();
+								++item.missing;
+							}
+						}
+						if (!changed) {
+							st.changedSince = {};
+							if (!st.retry) {
+								return;
+							}
+						}
+					}
+				}
+				if (changed) {
 					SKSE::log::info("    {:08X}: outfit rebuilt (re-equip, outfit change or 3D reload): applying again", a_id);
 					st.retries = 0;
 				} else if (st.retry) {
+					onlyFailed = true;
 					++st.retries;
 					SKSE::log::info("    {:08X}: a physics swap failed: applying again ({} of 3)", a_id, st.retries);
 				} else {
@@ -1570,7 +1675,7 @@ namespace settle::official
 				}
 				st.retry = false;
 				Unfreeze(st);
-				QueueApply(st);
+				QueueApply(st, onlyFailed);
 			}
 
 			// Hug on, nothing on its way to FSMP, and not frozen (nor tried) since the last change.
@@ -1649,6 +1754,7 @@ namespace settle::official
 				std::optional<hug::RefPose> pose;  // measured once, only if an item needs ties
 				std::optional<NodeIndex>    nodes;
 				std::uint32_t               totalTies = 0;
+				const bool                  onlyFailed = std::exchange(st.onlyFailed, false);
 				const auto                  worn = Timed(perf.paths, [&] { return WornPhysicsPaths(actor, armor); });
 
 				for (const auto& [nif, copies] : worn) {
@@ -1681,6 +1787,11 @@ namespace settle::official
 						item.DropClones();
 						item.shape.reset();
 					}
+					if (onlyFailed && !isNew && !item.failed && !item.uncertain && item.shape && Lower(item.current) != Lower(item.standing)) {
+						totalTies += item.ties;
+						continue;  // measuring it again could give slightly other ties, so one more rebuild for nothing
+					}
+					item.failed = false;
 					const bool wantHug = st.hugOn && !st.skip.contains(Lower(item.standing)) && !st.skip.contains(Lower(nif));
 					bool       wantSeat = st.seatOn;
 					std::string target = item.standing;
@@ -1821,9 +1932,11 @@ namespace settle::official
 
 					// Not sure which file FSMP runs (see above): start from the more likely one; a wrong guess makes the swap fail
 					// and OnSwapFailed continues from the other (the NIF's file, or the file FSMP last confirmed).
+					bool doubt = false;
 					if (item.uncertain) {
 						item.uncertain = false;
 						const auto r = RanFor(st.id, it->first);
+						doubt = !r.empty();
 						if (r.empty()) {
 							item.current = item.nif;
 						} else {
@@ -1854,7 +1967,7 @@ namespace settle::official
 						// (tied to the seated thighs, pressed onto the seat) into the new system and skips its reset, so the
 						// cloth can stay caught on the outfit's body collision; reset the actor's physics once afterwards
 						const bool backHome = !st.seatOn && !st.hugOn && Lower(target) == Lower(item.nif) && Lower(from) != Lower(item.nif);
-						const bool queued = Swap(actor, from, target, [this, id, key, from, target, backHome](bool ok) {
+						const bool queued = Swap(actor, from, target, Lower(from) == Lower(item.nif), [this, id, key, from, target, backHome](bool ok) {
 							if (ok) {
 								SetRan(id, key, target);
 								if (backHome) {
@@ -1865,12 +1978,13 @@ namespace settle::official
 							}
 							Answered(id);
 							SKSE::log::info("--- {:08X}: '{}' -> '{}': {}", id, from, target, ok ? "ok" : "failed (outfit changed or actor unloaded)");
-						}, LatestOf(id, key), item.copies);
+						}, LatestOf(id, key), item.copies, doubt);
 						if (!queued) {
 							if (g_off) {
 								return totalTies;
 							}
 							item.current = from;
+							item.failed = true;
 							--st.pending;
 							st.retry = st.retries < 3;
 						}
@@ -2003,6 +2117,8 @@ namespace settle::official
 				}
 				constexpr auto  kSettle = std::chrono::milliseconds(1000);  // standing this long
 				constexpr float kCaught = 15.0f;                            // units from the rest pose
+				constexpr float kMore = 10.0f;      // further out than the outfit hangs by itself
+				constexpr float kMostHang = 60.0f;
 				const auto now = PerfClock::now();
 				for (auto it = resets.begin(); it != resets.end();) {
 					const auto id = it->first;
@@ -2010,6 +2126,9 @@ namespace settle::official
 					auto*      root = actor ? actor->Get3D(false) : nullptr;
 					auto       s = actors.find(id);
 					if (!root || (s != actors.end() && (s->second.seatOn || s->second.hugOn))) {
+						if (auto h = hangs.find(id); h != hangs.end()) {
+							h->second.measure = false;
+						}
 						it = resets.erase(it);
 						continue;
 					}
@@ -2024,7 +2143,19 @@ namespace settle::official
 					}
 					resets.erase(it);
 					const float gap = RestGap(root, root->world, false);
-					if (gap <= kCaught) {
+					const auto  worn = FormIDs(WornArmor(actor));
+					auto&       hang = hangs[id];
+					if (hang.worn != worn) {
+						hang = { worn };
+					}
+					if (hang.measure) {
+						// a second after a reset: this is how the outfit hangs when nothing is caught
+						hang.measure = false;
+						hang.gap = std::min(gap, kMostHang);
+						SKSE::log::info("--- {:08X}: after the reset this outfit hangs {:.0f} units from its rest pose", id, gap);
+						return;
+					}
+					if (gap <= std::max(kCaught, hang.gap + kMore)) {
 						SKSE::log::info("--- {:08X}: cloth hangs freely after standing up ({:.0f} units from its rest pose), no reset needed", id, gap);
 						return;  // one actor per frame
 					}
@@ -2036,6 +2167,8 @@ namespace settle::official
 					RE::BSTSmartPointer<RE::BSScript::IStackCallbackFunctor> none;
 					if (Called(vm->DispatchStaticCall("DynamicHDT", "ResetPhysics", args, none), "ResetPhysics")) {
 						SKSE::log::info("--- {:08X}: cloth still {:.0f} units from its rest pose after standing up: physics reset (clean start)", id, gap);
+						hang.measure = true;
+						resets.insert_or_assign(id, now);
 					}
 					return;  // one per frame: FSMP rebuilds everything the actor wears
 				}
@@ -2071,6 +2204,7 @@ namespace settle::official
 				ran.clear();
 				returning.clear();
 				resets.clear();
+				hangs.clear();
 				freezeQueue.clear();
 				reportQueue.clear();
 				applyQueue.clear();
@@ -2084,6 +2218,13 @@ namespace settle::official
 			std::chrono::steady_clock::time_point             lastWatch{};
 			std::unordered_map<RE::FormID, std::chrono::steady_clock::time_point> returning;  // 3D back since
 			std::unordered_map<RE::FormID, PerfClock::time_point> resets;  // when the outfit went back to its own file, see ResetStood
+			struct Hang
+			{
+				std::vector<RE::FormID> worn;
+				float                   gap = 0.0f;
+				bool                    measure = false;
+			};
+			std::unordered_map<RE::FormID, Hang>              hangs;  // how far an outfit hangs from its rest pose by itself, see ResetStood
 			std::deque<RE::FormID>                            applyQueue;  // actors to Apply, one per frame
 			std::unordered_map<RE::FormID, std::vector<Clone>> leaving;  // see Leave
 			std::vector<RE::FormID>                           freezeQueue;
@@ -2140,6 +2281,13 @@ namespace settle::official
 		g_physics.clear();
 		if (g_world) {
 			g_world->ResetPending();  // swaps queued before the load were dropped with the old game's scripts
+		}
+	}
+
+	void HoldSeat(RE::FormID a_actor, double a_seconds)
+	{
+		if (g_world && !g_off) {
+			g_world->HoldSeat(a_actor, a_seconds);
 		}
 	}
 

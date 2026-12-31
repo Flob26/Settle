@@ -11,8 +11,9 @@ namespace game
 	}
 
 	struct System { std::string file; bool built = false; bool seat = false; std::vector<RE::NiPoint3> verts; int ties = 0; };
-	struct Item { RE::NiPointer<RE::NiNode> node; std::string file, nif; System sys; };
+	struct Item { RE::NiPointer<RE::NiNode> node; std::string file, nif; System sys; bool first = false; };
 	inline std::unordered_map<RE::FormID, std::vector<Item>> fsmp;
+	inline int firstRebuilds = 0;      // on the 1st-person skeleton (nobody sees them)
 	inline int rebuilds = 0, resetsDone = 0, renderErrors = 0, motionErrors = 0;
 	inline bool  direct = !std::getenv("SETTLE_VM");  // FSMP's function can be called without the script engine
 	inline int   heldFrames = 0;
@@ -52,15 +53,17 @@ namespace game
 			if (i.file == o) {  // letter by letter, first match only
 				i.file = n;
 				i.sys = Build(i);
+				firstRebuilds += i.first;
 				// createOrUpdateSystem: reference pose, update, animated pose back, update
-				if (auto* act = RE::TESForm::LookupByID<RE::Actor>(a); act && act->root) {
-					auto* pelvis = act->root->GetObjectByName("NPC Pelvis [Pelv]");
+				if (auto* act = RE::TESForm::LookupByID<RE::Actor>(a); act && (i.first ? act->root1 : act->root)) {
+					auto& root = i.first ? act->root1 : act->root;
+					auto* pelvis = root->GetObjectByName("NPC Pelvis [Pelv]");
 					const auto was = pelvis->local;
 					RE::NiUpdateData d;
 					pelvis->local.translate.z += 30;
-					act->root->Update(d);
+					root->Update(d);
 					pelvis->local = was;
-					act->root->Update(d);
+					root->Update(d);
 				}
 				return true;
 			}
@@ -160,6 +163,24 @@ namespace game
 		for (std::size_t k = 0; k < v.size(); ++k)
 			if (v[k].nif == o.xml && v[k].node->name == RE::BSFixedString(o.model + " attached")) { a->root->DetachChild(v[k].node.get()); v.erase(v.begin() + k); break; }
 	}
+	// The 1st-person copies of what an actor wears: tracked by FSMP, without physics of their own. a_before: found first.
+	inline void FirstPerson(RE::Actor* a, bool a_before)
+	{
+		std::vector<Item> copies;
+		a->root1 = Skeleton(a);
+		for (auto& i : fsmp[a->id]) {
+			Item c;
+			c.node = RE::NiPointer<RE::NiNode>(Node("1st copy"));
+			a->root1->AsNode()->AttachChild(c.node.get());
+			c.nif = c.file = i.nif;
+			c.first = true;
+			copies.push_back(c);
+		}
+		RE::NiUpdateData d;
+		a->root1->Update(d);
+		auto& v = fsmp[a->id];
+		v.insert(a_before ? v.begin() : v.end(), copies.begin(), copies.end());
+	}
 	inline void Load3D(RE::Actor* a, const std::vector<Outfit>& worn)
 	{
 		a->root = Skeleton(a);
@@ -239,7 +260,7 @@ namespace game
 		for (auto& [id, items] : fsmp)
 			if (auto* a = RE::TESForm::LookupByID<RE::Actor>(id); a && a->root)
 				for (auto& i : items)
-					if (auto* c = i.node->GetObjectByName("hdtSSEPhysics_AutoRename_Armor_1 Skirt1")) f(c);
+					if (auto* c = i.first ? nullptr : i.node->GetObjectByName("hdtSSEPhysics_AutoRename_Armor_1 Skirt1")) f(c);
 	}
 	inline void RunVM()
 	{
@@ -258,7 +279,7 @@ namespace game
 	{
 		std::chrono::fake_clock::t += std::chrono::nanoseconds((long long)(dt * 1e9));
 		for (auto& [id, items] : fsmp)  // animation
-			if (auto* a = RE::TESForm::LookupByID<RE::Actor>(id); a && a->root) { RE::NiUpdateData d; a->root->Update(d); }
+			if (auto* a = RE::TESForm::LookupByID<RE::Actor>(id); a && a->root) { RE::NiUpdateData d; a->root->Update(d); if (a->root1) a->root1->Update(d); }
 		if (!vmAfterSync) RunVM();
 		std::vector<std::function<void()>> q;
 		q.swap(SKSE::GetTaskInterface()->q);

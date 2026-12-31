@@ -34,6 +34,9 @@ namespace settle::official
 	// The actor's hug has reached FSMP and the cloth has not been frozen since the last change.
 	bool ReadyToFreeze(RE::FormID a_actor);
 
+	// Right after addCollider: the seat may wait this long for the hug, so that FSMP rebuilds the outfit once, not twice.
+	void HoldSeat(RE::FormID a_actor, double a_seconds);
+
 	// Re-applies the actor's physics copies if FSMP rebuilt its outfit (re-equip, 3D reload) or a swap failed.
 	// Main thread; cheap when nothing changed. No-op when Settle runs on the fork.
 	void Refresh(RE::FormID a_actor);

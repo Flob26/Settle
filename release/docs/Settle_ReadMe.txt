@@ -1,4 +1,4 @@
-Settle - Seat Collision for SMP Cloth  2.1.0
+Settle - Seat Collision for SMP Cloth  2.1.1
 ============================================
 
 What it does
@@ -45,6 +45,12 @@ Known limits
 - The experimental horse collider of 1.x (bHorseCollider) is not available in 2.0.
 
 Changelog
+- 2.1.1: fewer hitches when sitting down and standing up, most of all with several SMP pieces on: the seat and the
+  leg hug are now one physics rebuild instead of two, and the player's 1st-person copy of an outfit is skipped where
+  possible.
+  A worn piece Settle can't find on the actor (some backpacks) no longer makes it rebuild the rest of the outfit.
+  If FSMP refuses a change, only that piece is tried again.
+  The physics reset after standing up now allows for outfits that always hang far out, so it runs less often.
 - 2.1.0: fixed the flicker while sitting down: actors could be drawn standing for a moment each time their outfit's
   physics were switched.
   Shorter pauses when someone sits, and fewer of them: the freeze no longer rebuilds the outfit's physics, the other

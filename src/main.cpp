@@ -958,6 +958,9 @@ namespace
 			SKSE::log::info("    seat at z {:.1f}{}: {} raised surfaces (armrests, backrest tops) left out", mesh.seatTop, mesh.byActor ? "" : " (by size)", mesh.aboveSeat);
 		}
 		remember(handle);
+		if (wantHug && handle) {
+			settle::official::HoldSeat(id, 0.4);  // the pose is looked at in 0.25 s
+		}
 		if (isPlayer && s.debugObj) {
 			WriteObj(bodies, std::format("{:08X}_{}", a_furn->GetFormID(), furnName.empty() ? "furniture" : furnName));
 		}
